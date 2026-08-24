@@ -154,6 +154,44 @@ codex-list/
 └── README.md
 ```
 
+## 角色与登录
+
+系统内置简单登录，区分两类角色（演示账号）：
+
+| 用户名 | 密码 | 角色 | 权限 |
+|--------|------|------|------|
+| `exec` | `exec123` | 高管 | 查看管理层概览、预警、趋势（只读） |
+| `sec`  | `sec123`  | 秘书 | 可编辑/新增/删除任务与决策 |
+
+> 演示用硬编码账号，生产环境请替换为真实鉴权（如企业 SSO / 数据库用户表）。
+
+## 测试
+
+核心纯逻辑（时间格式、文本判空、逾期计算、RTASR 帧解析）已覆盖单元测试：
+
+```bash
+.venv/Scripts/python.exe -m pip install -r requirements-dev.txt
+.venv/Scripts/python.exe -m pytest
+```
+
+## Docker 部署
+
+```bash
+docker build -t meeting-butler .
+docker run -p 8501:8501 --env-file .env meeting-butler
+# 浏览器打开 http://localhost:8501
+```
+
+> `.dockerignore` 已排除 `.env`、`data/`、`.venv/` 等，避免密钥与本地数据进入镜像。
+
+## 评估（论文「实验与评估」章节用）
+
+`evaluation/` 提供量化工具：
+
+- `metrics.py`：`compute_wer()` 计算词错误率（转写准确率），`measure_pipeline_latency()` 测量纪要生成基线时延
+- 运行：`.venv/Scripts/python.exe evaluation/metrics.py`
+- 详见 [evaluation/README.md](./evaluation/README.md)
+
 ## 许可证
 
 本项目采用 [MIT License](./LICENSE)。

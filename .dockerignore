@@ -1,0 +1,28 @@
+# 密钥与本地环境
+.env
+.env.example
+
+# 数据与用户上传
+data/
+*.db
+*.bak
+
+# 虚拟环境
+.venv/
+env/
+
+# 缓存与日志
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+
+# 内部/工具目录
+.workbuddy/
+.agents/
+.git/
+.gitignore
+
+# 测试与评估（生产镜像无需）
+tests/
+evaluation/

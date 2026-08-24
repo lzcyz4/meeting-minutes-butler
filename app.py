@@ -22,6 +22,18 @@ from pathlib import Path
 from typing import Generator, Protocol
 
 import streamlit as st
+from streamlit_autorefresh import st_autorefresh
+
+try:
+    from streamlit_webrtc import webrtc_streamer, WebRtcMode, AudioProcessorBase, RTCConfiguration
+    import av
+
+    _STREAMLIT_WEBRTC_OK = True
+except Exception as _webrtc_import_err:  # 浏览器实时麦克风组件可选；失败时回退到文件上传+明确提示
+    webrtc_streamer = WebRtcMode = AudioProcessorBase = RTCConfiguration = None  # type: ignore[misc,assignment]
+    av = None  # type: ignore[assignment]
+    _STREAMLIT_WEBRTC_OK = False
+
 from docx import Document
 from docx.enum.section import WD_ORIENT
 from docx.enum.table import WD_TABLE_ALIGNMENT
@@ -53,6 +65,7 @@ class Meeting(Base):
     processing_status: Mapped[str] = mapped_column(String(30), default="待处理")
     transcript: Mapped[str] = mapped_column(Text, default="")
     summary: Mapped[str] = mapped_column(Text, default="")
+    error_message: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     segments: Mapped[list[TranscriptSegment]] = relationship(back_populates="meeting", cascade="all, delete-orphan")
     decisions: Mapped[list[Decision]] = relationship(back_populates="meeting", cascade="all, delete-orphan")
@@ -68,6 +81,7 @@ class TranscriptSegment(Base):
     text: Mapped[str] = mapped_column(Text)
     segment_summary: Mapped[str] = mapped_column(Text)
     displayed: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_partial: Mapped[bool] = mapped_column(Boolean, default=False)
     meeting: Mapped[Meeting] = relationship(back_populates="segments")
 
 
@@ -509,6 +523,218 @@ class XunfeiSpeechService:
         return segments
 
 
+# WebRTC 实时麦克风音频队列（RTASR 同一 APPID 同时只能保持一个连接，因此单例即可）
+_WEBRTC_AUDIO_QUEUE: queue.Queue[bytes | None] = queue.Queue(maxsize=2000)
+
+# WebRTC 停止信号：用户点击 STOP 时设置，强制 RTASR 发送线程立即退出
+_WEBRTC_STOP_EVENT = threading.Event()
+
+# WebRTC 音频输入统计：回调线程写入，后台识别线程读取，用于判断是否有麦克风输入/静音
+_WEBRTC_AUDIO_STATS = {"bytes": 0, "rms_max": 0.0, "frames": 0, "sample_rate": 0, "channels": 0}
+_WEBRTC_AUDIO_STATS_LOCK = threading.Lock()
+
+# 调试：把麦克风采集到的音频写入本地 WAV，便于用户/开发者验证麦克风是否真的收到了声音。
+_WEBRTC_DEBUG_WAV: wave.Wave_write | None = None
+_WEBRTC_DEBUG_WAV_LOCK = threading.Lock()
+_WEBRTC_DEBUG_PATH: Path | None = None
+
+
+def _pcm_rms(pcm: bytes) -> float:
+    """计算 16-bit 小端 PCM 的 RMS 能量。"""
+    import math
+
+    n = len(pcm) // 2
+    if n == 0:
+        return 0.0
+    sum_sq = sum(
+        int.from_bytes(pcm[i : i + 2], "little", signed=True) ** 2
+        for i in range(0, len(pcm), 2)
+    )
+    return math.sqrt(sum_sq / n)
+
+
+def _start_webrtc_debug_wav() -> None:
+    """开启麦克风采集调试 WAV 写入。"""
+    global _WEBRTC_DEBUG_WAV, _WEBRTC_DEBUG_PATH
+    with _WEBRTC_DEBUG_WAV_LOCK:
+        if _WEBRTC_DEBUG_WAV is not None:
+            try:
+                _WEBRTC_DEBUG_WAV.close()
+            except Exception:
+                pass
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        _WEBRTC_DEBUG_PATH = UPLOAD_DIR / f"webrtc_debug_{uuid.uuid4().hex[:10]}.wav"
+        try:
+            _WEBRTC_DEBUG_WAV = wave.open(str(_WEBRTC_DEBUG_PATH), "wb")
+            _WEBRTC_DEBUG_WAV.setnchannels(1)
+            _WEBRTC_DEBUG_WAV.setsampwidth(2)
+            _WEBRTC_DEBUG_WAV.setframerate(16000)
+        except Exception as exc:
+            print(f"[WebRTC Processor] debug wav open error: {exc}")
+            _WEBRTC_DEBUG_WAV = None
+
+
+def _write_webrtc_debug_pcm(pcm: bytes) -> None:
+    with _WEBRTC_DEBUG_WAV_LOCK:
+        if _WEBRTC_DEBUG_WAV is not None:
+            try:
+                _WEBRTC_DEBUG_WAV.writeframes(pcm)
+            except Exception as exc:
+                print(f"[WebRTC Processor] debug wav write error: {exc}")
+
+
+def _close_webrtc_debug_wav() -> None:
+    global _WEBRTC_DEBUG_WAV, _WEBRTC_DEBUG_PATH
+    with _WEBRTC_DEBUG_WAV_LOCK:
+        if _WEBRTC_DEBUG_WAV is not None:
+            try:
+                _WEBRTC_DEBUG_WAV.close()
+            except Exception:
+                pass
+            _WEBRTC_DEBUG_WAV = None
+            print(f"[WebRTC Processor] debug wav saved: {_WEBRTC_DEBUG_PATH}")
+
+
+class WebRTCAudioProcessor(AudioProcessorBase):
+    """streamlit-webrtc 音频处理器：把浏览器麦克风音频重采样为 16kHz 单声道 PCM。
+
+    处理后的 PCM 数据写入全局队列，由后台线程实时推送到讯飞 RTASR，
+    从而实现「边录音边吐字」。
+    """
+
+    def __init__(self) -> None:
+        self._resampler: av.audio.resampler.AudioResampler | None = None
+
+    def set_status(self, status: bool) -> None:
+        """streamlit-webrtc 会在组件状态变化时调用；开始播放时开启调试录音。"""
+        if status:
+            _start_webrtc_debug_wav()
+        else:
+            _close_webrtc_debug_wav()
+
+    def recv(self, frame: av.AudioFrame) -> av.AudioFrame:
+        """每收到一帧音频就进行重采样并入队。
+
+        使用 av.AudioResampler 将浏览器麦克风常见格式（通常为 48kHz 立体声）
+        统一转码为 16kHz/16bit/单声道 PCM。所有重采样输出帧都会入队，避免
+        PyAV 内部缓存导致音频延迟或丢失。
+        """
+        try:
+            if av is None:
+                return frame
+            # 第一次收到音频帧时，若调试录音尚未开启则自动开启
+            if _WEBRTC_DEBUG_WAV is None:
+                _start_webrtc_debug_wav()
+            if self._resampler is None:
+                self._resampler = av.audio.resampler.AudioResampler(
+                    format="s16", layout="mono", rate=16000
+                )
+            resampled = self._resampler.resample(frame)
+            # 一次可能输出多帧，全部入队
+            out_frames = list(resampled) if resampled else []
+            if not out_frames:
+                # 缓冲不足时保留状态，返回原始帧
+                return frame
+            for out_frame in out_frames:
+                pcm = out_frame.to_ndarray().tobytes()
+                if not pcm:
+                    continue
+                # 队列满时丢弃最旧数据，避免阻塞 WebRTC 回调
+                while True:
+                    try:
+                        _WEBRTC_AUDIO_QUEUE.put(pcm, timeout=0.005)
+                        break
+                    except queue.Full:
+                        try:
+                            _WEBRTC_AUDIO_QUEUE.get_nowait()
+                        except queue.Empty:
+                            pass
+                _write_webrtc_debug_pcm(pcm)
+                # 统计麦克风输入能量，用于判断是否有麦克风/是否静音
+                rms = _pcm_rms(pcm)
+                with _WEBRTC_AUDIO_STATS_LOCK:
+                    _WEBRTC_AUDIO_STATS["bytes"] += len(pcm)
+                    _WEBRTC_AUDIO_STATS["frames"] += 1
+                    if rms > _WEBRTC_AUDIO_STATS["rms_max"]:
+                        _WEBRTC_AUDIO_STATS["rms_max"] = rms
+            # 记录原始帧格式，便于前端诊断
+            with _WEBRTC_AUDIO_STATS_LOCK:
+                _WEBRTC_AUDIO_STATS["sample_rate"] = frame.sample_rate
+                _WEBRTC_AUDIO_STATS["channels"] = len(frame.layout.channels) if frame.layout else 0
+        except Exception as exc:
+            # 不要中断 WebRTC 媒体流；错误会在前端通过 meeting.error_message 展示
+            print(f"[WebRTC Processor] error: {exc}")
+        return frame
+
+
+# 系统内部音频（声卡回环/虚拟声卡）实时队列与统计
+_INTERNAL_AUDIO_QUEUE: queue.Queue[bytes | None] = queue.Queue(maxsize=2000)
+_INTERNAL_AUDIO_STOP_EVENT = threading.Event()
+_INTERNAL_AUDIO_STATS = {"bytes": 0, "rms_max": 0.0, "frames": 0}
+_INTERNAL_AUDIO_STATS_LOCK = threading.Lock()
+
+
+def _list_input_audio_devices() -> list[dict[str, object]]:
+    """枚举本机可用音频输入设备（含回环/虚拟设备）。
+
+    返回列表项：{"index": int, "name": str, "channels": int, "is_loopback": bool}
+    """
+    try:
+        import sounddevice as sd
+    except Exception as exc:
+        print(f"[_list_input_audio_devices] import error: {exc}")
+        return []
+    try:
+        devices = sd.query_devices()
+        inputs: list[dict[str, object]] = []
+        loopback_keywords = [
+            "立体声混音", "stereo mix", "wave out", "cable output", "cable",
+            "blackhole", "soundflower", "monitor", "loopback", "回环",
+        ]
+        for idx, dev in enumerate(devices):
+            max_in = int(dev.get("max_input_channels", 0))
+            if max_in > 0:
+                name = str(dev.get("name", ""))
+                is_loopback = any(kw in name.lower() for kw in loopback_keywords)
+                inputs.append({
+                    "index": idx,
+                    "name": name,
+                    "channels": max_in,
+                    "is_loopback": is_loopback,
+                })
+        return inputs
+    except Exception as exc:
+        print(f"[_list_input_audio_devices] error: {exc}")
+        return []
+
+
+def _internal_audio_callback(
+    indata: object, frames: int, time_info: object, status: object
+) -> None:
+    """sounddevice InputStream 回调：将 16kHz 单声道 int16 PCM 推入识别队列。"""
+    if _INTERNAL_AUDIO_STOP_EVENT.is_set():
+        return
+    try:
+        pcm = indata.tobytes()  # type: ignore[union-attr]
+        rms = _pcm_rms(pcm)
+        with _INTERNAL_AUDIO_STATS_LOCK:
+            _INTERNAL_AUDIO_STATS["bytes"] += len(pcm)
+            _INTERNAL_AUDIO_STATS["frames"] += 1
+            if rms > _INTERNAL_AUDIO_STATS["rms_max"]:
+                _INTERNAL_AUDIO_STATS["rms_max"] = rms
+        while True:
+            try:
+                _INTERNAL_AUDIO_QUEUE.put(pcm, timeout=0.005)
+                break
+            except queue.Full:
+                try:
+                    _INTERNAL_AUDIO_QUEUE.get_nowait()
+                except queue.Empty:
+                    pass
+    except Exception as exc:
+        print(f"[_internal_audio_callback] error: {exc}")
+
+
 class XunfeiRealtimeSpeechService:
     """iFlyTek real-time streaming ASR service via WebSocket (实时语音转写 API).
 
@@ -723,8 +949,179 @@ class XunfeiRealtimeSpeechService:
                 ))
             if segments:
                 yield segments[:]
-            else:
-                raise RuntimeError("讯飞实时转写返回了空结果，请检查音频内容是否包含有效语音。")
+            # 空结果不再抛异常；调用方根据是否有音频输入给出友好提示
+        finally:
+            if ws_app is not None:
+                try:
+                    ws_app.close()
+                except Exception:
+                    pass
+            XunfeiRealtimeSpeechService._connection_lock.release()
+
+    def transcribe_stream_from_queue(
+        self,
+        audio_queue: queue.Queue[bytes | None],
+        stop_event: threading.Event | None = None,
+    ) -> Generator[list[SegmentPayload], None, None]:
+        """从实时音频队列读取 PCM 数据并推送到 RTASR，边录音边返回识别结果。
+
+        队列中的 ``None`` 表示音频流结束。``stop_event`` 供外部调用方在用户点击
+        停止时立即中断发送线程，避免空音频或长静音时卡住。每个 yield 返回截至当前
+        的所有片段，最后一条为正在识别的中间结果（末尾带 ``▍``）。
+        """
+        try:
+            import websocket
+        except ImportError:
+            raise RuntimeError("缺少 websocket-client 依赖。请执行：pip install websocket-client")
+
+        if not XunfeiRealtimeSpeechService._connection_lock.acquire(blocking=False):
+            raise RuntimeError(
+                "已有实时转写任务在运行。讯飞 RTASR 同一 APPID 同时只能保持一个连接，"
+                "请等待当前任务完成，或关闭其他浏览器标签/窗口。"
+            )
+        ws_app: websocket.WebSocketApp | None = None
+        try:
+            ws_url = self._build_ws_url()
+            result_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+            handshake = threading.Event()
+
+            def on_message(_ws, message: str) -> None:
+                try:
+                    data = json.loads(message)
+                except json.JSONDecodeError:
+                    return
+                action = data.get("action")
+                if action == "started" and data.get("code") == "0":
+                    handshake.set()
+                elif action == "result" and data.get("code") == "0":
+                    result_queue.put(("result", data["data"]))
+                elif action == "error":
+                    result_queue.put(("error", f"{data.get('desc', '未知错误')}（code={data.get('code')}）"))
+
+            def on_error(_ws, error: Exception) -> None:
+                err_str = str(error)
+                err_type = type(error).__name__
+                is_close = (
+                    "opcode=8" in err_str
+                    or "close" in err_str.lower()
+                    or "rcode=1000" in err_str
+                    or "rcode=1001" in err_str
+                    or "1000" in err_str
+                    or "ConnectionClosed" in err_type
+                    or "websocket" in err_type.lower()
+                )
+                if is_close:
+                    return
+                result_queue.put(("error", err_str))
+
+            def on_close(_ws, _status, _msg) -> None:
+                result_queue.put(("done", None))
+
+            def on_open(_ws) -> None:
+                def _send() -> None:
+                    handshake.wait(timeout=10)
+                    if not handshake.is_set():
+                        result_queue.put(("error", "WebSocket 握手超时，请检查网络或凭据。"))
+                        return
+                    buffer = b""
+                    empty_loops = 0
+                    while True:
+                        # 外部点击停止时立即中断，避免空音频/长静音场景卡住
+                        if stop_event is not None and stop_event.is_set():
+                            break
+                        try:
+                            chunk = audio_queue.get(timeout=0.3)
+                        except queue.Empty:
+                            empty_loops += 1
+                            # 连续 2 秒没音频且缓冲区为空，认为用户已停止说话
+                            if empty_loops > 6 and not buffer:
+                                break
+                            continue
+                        if chunk is None:
+                            break
+                        empty_loops = 0
+                        buffer += chunk
+                        while len(buffer) >= self.FRAME_SIZE:
+                            _ws.send(buffer[: self.FRAME_SIZE], opcode=websocket.ABNF.OPCODE_BINARY)
+                            buffer = buffer[self.FRAME_SIZE :]
+                            time.sleep(self.FRAME_INTERVAL)
+                    if buffer:
+                        if len(buffer) < self.FRAME_SIZE:
+                            buffer += b"\x00" * (self.FRAME_SIZE - len(buffer))
+                        _ws.send(buffer[: self.FRAME_SIZE], opcode=websocket.ABNF.OPCODE_BINARY)
+                    _ws.send(json.dumps({"end": True}))
+                    # 主动关闭 WebSocket，立即触发 on_close，避免空音频/长静音时无限等待服务端
+                    time.sleep(0.2)
+                    try:
+                        _ws.close()
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_send, daemon=True).start()
+
+            ws_app = websocket.WebSocketApp(
+                ws_url, on_open=on_open, on_message=on_message,
+                on_error=on_error, on_close=on_close,
+            )
+            ws_thread = threading.Thread(target=ws_app.run_forever, daemon=True)
+            ws_thread.start()
+
+            segments: list[SegmentPayload] = []
+            cur_text = ""
+            cur_bg = 0
+            last_partial_text = ""
+            last_partial_bg = 0
+
+            while True:
+                try:
+                    msg_type, payload = result_queue.get(timeout=120)
+                except queue.Empty:
+                    raise RuntimeError("实时转写超时（2 分钟无数据返回），请检查网络连接或音频内容。")
+
+                if msg_type == "error":
+                    raise RuntimeError(f"讯飞实时转写失败：{payload}")
+                if msg_type == "done":
+                    break
+                if msg_type != "result":
+                    continue
+
+                try:
+                    text, bg, ed, seg_type = self._extract_text(payload)  # type: ignore[arg-type]
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    continue
+
+                if seg_type == "0":
+                    if _has_meaningful_text(text):
+                        segments.append(SegmentPayload(
+                            format_timestamp_ms(bg), format_timestamp_ms(ed) if ed else "",
+                            text, "正在生成片段摘要…",
+                        ))
+                    cur_text = ""
+                    last_partial_text = ""
+                else:
+                    cur_text = text
+                    cur_bg = bg
+                    if _has_meaningful_text(text):
+                        last_partial_text = text
+                        last_partial_bg = bg
+
+                display = segments[:]
+                if _has_meaningful_text(cur_text):
+                    display.append(SegmentPayload(
+                        format_timestamp_ms(cur_bg), "",
+                        cur_text + " ▍", "正在识别…",
+                    ))
+                yield display
+
+            final_text = cur_text if _has_meaningful_text(cur_text) else last_partial_text
+            final_bg = cur_bg if _has_meaningful_text(cur_text) else last_partial_bg
+            if _has_meaningful_text(final_text):
+                segments.append(SegmentPayload(
+                    format_timestamp_ms(final_bg), "", final_text, "正在生成片段摘要…",
+                ))
+            if segments:
+                yield segments[:]
+            # 空结果不再抛异常；调用方根据是否有音频输入给出友好提示
         finally:
             if ws_app is not None:
                 try:
@@ -874,9 +1271,33 @@ def init_db() -> None:
     UPLOAD_DIR.mkdir(exist_ok=True)
     Base.metadata.create_all(engine)
     migrate_action_item_schema()
+    migrate_transcript_segments_schema()
+    migrate_meetings_schema()
     with SessionLocal() as db:
         if db.scalar(select(Meeting.id).limit(1)) is None:
             seed_demo_meeting(db)
+
+
+def migrate_transcript_segments_schema() -> None:
+    """为已有数据库的 transcript_segments 表增加 is_partial 列。"""
+    with engine.begin() as connection:
+        rows = connection.exec_driver_sql("PRAGMA table_info(transcript_segments)").fetchall()
+        existing = {row[1] for row in rows}
+        if "is_partial" not in existing:
+            connection.exec_driver_sql(
+                "ALTER TABLE transcript_segments ADD COLUMN is_partial BOOLEAN NOT NULL DEFAULT 0"
+            )
+
+
+def migrate_meetings_schema() -> None:
+    """为已有数据库的 meetings 表增加 error_message 列（用于回传后台处理错误）。"""
+    with engine.begin() as connection:
+        rows = connection.exec_driver_sql("PRAGMA table_info(meetings)").fetchall()
+        existing = {row[1] for row in rows}
+        if "error_message" not in existing:
+            connection.exec_driver_sql(
+                "ALTER TABLE meetings ADD COLUMN error_message TEXT NOT NULL DEFAULT ''"
+            )
 
 
 def migrate_action_item_schema() -> None:
@@ -997,6 +1418,183 @@ def prepare_meeting(db: Session, meeting: Meeting) -> None:
     db.commit()
 
 
+def _persist_realtime_segments(db: Session, meeting: Meeting, segments: list[SegmentPayload]) -> tuple[int, bool]:
+    """增量落库：把 final 和 partial 转写段落都写入/更新数据库。
+
+    - final 段落按时间顺序追加，已存在则更新摘要。
+    - partial 段落只保留最新一条（sequence=999999），本帧无 partial 时清理旧记录。
+    - 返回 (当前 final 段落数, 是否有 partial)。
+
+    这样即使切到「决策追踪看板」再回来，仍能看到最新识别进度；
+    转写中断时也不会丢失已识别内容。
+    """
+    existing = db.scalars(
+        select(TranscriptSegment).where(TranscriptSegment.meeting_id == meeting.id)
+    ).all()
+    seen: dict[tuple[str, str], TranscriptSegment] = {}
+    partial_row: TranscriptSegment | None = None
+    for s in existing:
+        if s.is_partial:
+            partial_row = s
+        else:
+            seen[(s.start_time, s.text[:24])] = s
+    seq = len([s for s in existing if not s.is_partial])
+    has_partial = False
+
+    for seg in segments:
+        raw_text = seg.text.rstrip()
+        is_partial = (not seg.end_time) or raw_text.endswith("▍")
+        summary = seg.summary or ("正在识别…" if is_partial else "会议转写片段。")
+        if is_partial:
+            has_partial = True
+            if partial_row is None:
+                partial_row = TranscriptSegment(
+                    meeting_id=meeting.id, sequence=999_999,
+                    start_time=seg.start_time or "LIVE", end_time="",
+                    text=raw_text, segment_summary=summary, displayed=True, is_partial=True,
+                )
+                db.add(partial_row)
+            else:
+                partial_row.start_time = seg.start_time or partial_row.start_time
+                partial_row.text = raw_text
+                partial_row.segment_summary = summary
+                partial_row.is_partial = True
+            continue
+
+        # final 段落
+        key = (seg.start_time, seg.text[:24])
+        if key in seen:
+            row = seen[key]
+            if row.segment_summary != summary:
+                row.segment_summary = summary
+            continue
+        seq += 1
+        db.add(TranscriptSegment(
+            meeting_id=meeting.id, sequence=seq,
+            start_time=seg.start_time, end_time=seg.end_time,
+            text=raw_text, segment_summary=summary, displayed=True, is_partial=False,
+        ))
+
+    # 本帧已无中间结果时，清理数据库中的 partial 占位行
+    if not has_partial and partial_row is not None:
+        db.delete(partial_row)
+
+    db.commit()
+    return seq, has_partial
+
+
+def _extract_rule_owner(text: str) -> str:
+    """从句子中简单提取负责人姓名（规则兜底，不完美但够用）。"""
+    patterns = [
+        r"由([^，。！？\s]{2,4}?)负责",
+        r"由([^，。！？\s]{2,4}?)牵头",
+        r"([^，。！？\s]{2,4}?)负责",
+        r"([^，。！？\s]{2,4}?)牵头",
+        r"负责人(?:为|是)?[:：]?\s*([^，。！？\s]{2,4})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text)
+        if m:
+            candidate = m.group(1).strip()
+            if candidate and candidate not in {"会议", "大家", "我们", "公司", "部门", "信息部", "采购部"}:
+                return candidate
+    return "未指定"
+
+
+def _extract_rule_deadline(text: str) -> date | None:
+    """从句子中简单提取截止日期（规则兜底）。"""
+    today = date.today()
+    # 相对时间：本周五、下周五、下周一
+    weekday_map = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+    m = re.search(r"(本周|下周|下下周)?(一|二|三|四|五|六|日|天)前", text)
+    if m:
+        prefix, wd = m.group(1) or "本周", m.group(2)
+        target = weekday_map[wd]
+        delta = target - today.weekday()
+        if prefix == "下周":
+            delta += 7
+        elif prefix == "下下周":
+            delta += 14
+        if delta < 0:
+            delta += 7
+        return today + timedelta(days=delta)
+    # 绝对日期：X月X日 / X月X号
+    m = re.search(r"(\d{1,2})月(\d{1,2})[日号]", text)
+    if m:
+        try:
+            return date(today.year, int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            pass
+    # 数字天数：3天内、五天内
+    m = re.search(r"(\d{1,2})天内", text)
+    if m:
+        return today + timedelta(days=int(m.group(1)))
+    return None
+
+
+def _rule_extract_decisions(segments: list[SegmentPayload]) -> list[DecisionPayload]:
+    """LLM 不可用时，使用规则从 final 段落中抽取潜在决策/任务。
+
+    只提取包含动作关键词且有一定实质内容的句子，作为「待确认」任务进入决策看板，
+    避免实时转写过程中看板始终为空。
+    """
+    action_keywords = ["负责", "牵头", "确认", "完成", "提交", "准备", "批准", "同意", "上线",
+                       "启动", "执行", "落实", "跟进", "审核", "审批", "报备", "协调", "推动"]
+    decisions: list[DecisionPayload] = []
+    for seg in segments:
+        text = seg.text.rstrip().rstrip("▍").strip()
+        if not _has_meaningful_text(text):
+            continue
+        if not any(kw in text for kw in action_keywords):
+            continue
+        owner = _extract_rule_owner(text)
+        deadline = _extract_rule_deadline(text)
+        decisions.append(DecisionPayload(
+            content=text,
+            source_text=text,
+            task=text,
+            owner=owner,
+            deadline=deadline,
+        ))
+    return decisions
+
+
+def _upsert_decisions(db: Session, meeting: Meeting, decisions: list[DecisionPayload], operation: str = "实时流式抽取") -> int:
+    """增量抽取决策与任务并去重入库。返回本次新增决策数。
+
+    同一会议下相同内容的决策、同一决策下相同内容的任务都会被跳过，
+    避免实时转写过程中多次增量抽取产生重复。
+    """
+    added = 0
+    for item in decisions:
+        if not item.content:
+            continue
+        if db.scalar(select(Decision).where(Decision.meeting_id == meeting.id, Decision.content == item.content)):
+            continue
+        decision = Decision(meeting_id=meeting.id, content=item.content,
+                            source_text=item.source_text, confirmed=False)
+        db.add(decision)
+        db.flush()
+        db.add(DecisionLog(decision_id=decision.id, operation=operation,
+                           detail="实时转写过程中由系统增量抽取决策，等待人工确认。"))
+        dup = db.scalar(
+            select(ActionItem)
+            .join(Decision, Decision.id == ActionItem.decision_id)
+            .where(Decision.meeting_id == meeting.id, ActionItem.content == item.task)
+        )
+        if dup:
+            continue
+        action = ActionItem(decision_id=decision.id, content=item.task,
+                            owner=item.owner, deadline=item.deadline, status="待确认")
+        db.add(action)
+        db.flush()
+        db.add(ActionLog(action_id=action.id, operation=operation,
+                         detail="实时转写过程中由系统增量生成任务，等待人工确认。"))
+        added += 1
+    db.commit()
+    return added
+
+
 def run_stream(meeting_id: int) -> None:
     with SessionLocal() as db:
         meeting = get_meeting(db, meeting_id)
@@ -1093,7 +1691,23 @@ def meeting_selector(meetings: list[Meeting]) -> int | None:
 
 def render_meeting_list() -> None:
     st.header("会议管理")
-    st.caption("创建会议、上传音频，并在处理完成后查看纪要与决策进度。")
+    st.caption(
+        "这里是全部会议的历史档案（含实时处理的会议）。可在此创建新会议、查看/删除历史记录；"
+        "实时转写请在「实时流式处理」发起，纪要与决策跟踪请在「会议处理 / 会议详情 / 决策追踪看板」操作。"
+    )
+
+    # 若后台有正在进行的实时任务，给出醒目提示，说明各页面的关系，避免“意义不明”。
+    live = _get_live_meeting()
+    if live is not None and live.processing_status == "进行中":
+        st.warning(
+            f"🔴 当前有一个实时处理任务正在进行：**{live.title}**。\n"
+            "可在「实时流式处理」页面观看逐句识别，或在「决策追踪看板」查看实时抽取的决策/任务；"
+            "本页为历史档案，刷新可见该会议已处于「进行中」。"
+        )
+        if st.button("前往实时流式处理页面", key="goto_rt"):
+            st.session_state.rt_jump_page = "实时流式处理"
+            st.rerun()
+
     with st.form("new_meeting", clear_on_submit=True):
         title = st.text_input("会议标题", placeholder="例如：供应链协同平台上线决策会")
         upload = st.file_uploader("会议音频", type=["mp3", "wav", "m4a"])
@@ -1118,7 +1732,7 @@ def render_meeting_list() -> None:
                 st.markdown(f"**{item.title}**  ")
                 st.caption(f"状态：{item.processing_status} · 创建于：{item.created_at.strftime('%Y-%m-%d %H:%M')} · 跟踪任务：{count} 条")
             with col_actions:
-                if st.button("删除", key=f"meet_del_{item.id}", type="secondary", help="删除此会议及其转写、决策、任务记录（不可恢复）"):
+                if can_edit() and st.button("删除", key=f"meet_del_{item.id}", type="secondary", help="删除此会议及其转写、决策、任务记录（不可恢复）"):
                     # Meeting 模型声明了 cascade="all, delete-orphan"，
                     # 会级联删除 transcript_segments / decisions（含 action_items、各类日志）
                     st.session_state[f"confirm_del_{item.id}"] = True
@@ -1141,6 +1755,7 @@ def render_meeting_list() -> None:
 
 def render_processing_page() -> None:
     st.header("会议处理")
+    st.caption("对「会议管理」中已创建的会议重新生成纪要（准实时批量处理）。新建并实时识别请使用「实时流式处理」。")
     with SessionLocal() as db:
         meetings = db.scalars(select(Meeting).order_by(Meeting.created_at.desc())).all()
         meeting_id = meeting_selector(meetings)
@@ -1175,6 +1790,7 @@ def render_processing_page() -> None:
 
 def render_detail_page() -> None:
     st.header("会议详情")
+    st.caption("查看已完成会议的摘要、决策与待办，并维护负责人/截止/状态等跟踪信息（秘书可编辑）。")
     with SessionLocal() as db:
         meetings = db.scalars(select(Meeting).order_by(Meeting.created_at.desc())).all()
         meeting_id = meeting_selector(meetings)
@@ -1194,85 +1810,94 @@ def render_detail_page() -> None:
             left, right = st.columns([5, 1])
             left.markdown(f"**{decision.content}**\n\n原文依据：{decision.source_text}")
             label = "已确认" if decision.confirmed else "待确认"
-            if right.button(label, key=f"decision_{decision.id}"):
+            if can_edit() and right.button(label, key=f"decision_{decision.id}"):
                 decision.confirmed = not decision.confirmed
                 state = "人工确认" if decision.confirmed else "取消确认"
                 log_decision_change(db, decision, state, f"决策状态变更为：{'已确认' if decision.confirmed else '待确认'}。")
                 db.commit()
                 st.rerun()
         st.subheader("待办事项")
+        editable = can_edit()
         for action in actions:
             with st.expander(f"{effective_status(action)} · {action.content}", expanded=effective_status(action) != "已完成"):
-                with st.form(f"action_{action.id}"):
-                    content = st.text_area("任务内容", value=action.content, key=f"content_{action.id}")
-                    owner = st.text_input("负责人", value=action.owner, key=f"owner_{action.id}")
-                    department = st.text_input("责任部门", value=action.department, key=f"department_{action.id}")
-                    deadline = st.date_input("截止日期", value=action.deadline or date.today(), key=f"deadline_{action.id}")
-                    status = st.selectbox("状态", [item for item in STATUSES if item != "已逾期"], index=["待确认", "进行中", "已完成"].index(action.status if action.status in ["待确认", "进行中", "已完成"] else "进行中"), key=f"status_{action.id}")
-                    executive_left, executive_right = st.columns(2)
-                    with executive_left:
-                        category = st.selectbox("决策类型", ["执行", "战略", "预算", "项目", "风险", "人事"], index=["执行", "战略", "预算", "项目", "风险", "人事"].index(action.category if action.category in ["执行", "战略", "预算", "项目", "风险", "人事"] else "执行"), key=f"category_{action.id}")
-                        priority = st.selectbox("优先级", ["高", "中", "低"], index=["高", "中", "低"].index(action.priority if action.priority in ["高", "中", "低"] else "中"), key=f"priority_{action.id}")
-                        risk_level = st.selectbox("风险等级", ["高", "中", "低"], index=["高", "中", "低"].index(action.risk_level if action.risk_level in ["高", "中", "低"] else "低"), key=f"risk_{action.id}")
-                    with executive_right:
-                        progress_value = st.slider("完成进度", min_value=0, max_value=100, value=max(0, min(100, action.progress or 0)), format="%d%%", key=f"progress_{action.id}")
-                        impact_amount = st.number_input("影响金额（元，选填）", min_value=0.0, value=float(action.impact_amount or 0), step=10000.0, key=f"amount_{action.id}")
-                        next_report = st.date_input("下次汇报日期", value=action.next_report_at or deadline, key=f"report_{action.id}")
-                    saved = st.form_submit_button("保存修改")
-                if saved:
-                    before = f"负责人={action.owner}；部门={action.department}；截止={action.deadline}；状态={action.status}；优先级={action.priority}；进度={action.progress}%"
-                    action.content = content.strip()
-                    action.owner = owner.strip() or "未指定"
-                    action.department = department.strip() or "未指定"
-                    action.deadline, action.status = deadline, status
-                    action.category, action.priority, action.risk_level = category, priority, risk_level
-                    action.progress = progress_value
-                    action.impact_amount = impact_amount or None
-                    action.next_report_at = next_report
-                    log_change(db, action, "人工更新", f"修改前：{before}。修改后：负责人={action.owner}；部门={action.department}；截止={action.deadline}；状态={action.status}；优先级={action.priority}；进度={action.progress}%")
-                    db.commit()
-                    st.success("已保存并记录操作历史。")
-                if st.button("删除此任务", key=f"delete_{action.id}"):
-                    db.delete(action)
-                    db.commit()
-                    st.rerun()
-        with st.form("new_action"):
-            st.markdown("**新增任务**")
-            content = st.text_input("新任务内容")
-            owner = st.text_input("新任务负责人")
-            department = st.text_input("责任部门")
-            deadline = st.date_input("新任务截止日期", value=date.today() + timedelta(days=7))
-            category = st.selectbox("决策类型", ["执行", "战略", "预算", "项目", "风险", "人事"], key="new_category")
-            priority = st.selectbox("优先级", ["高", "中", "低"], index=1, key="new_priority")
-            risk_level = st.selectbox("风险等级", ["高", "中", "低"], index=2, key="new_risk")
-            created = st.form_submit_button("新增任务")
-        if created:
-            if not content.strip():
-                st.error("新任务内容不能为空。")
-            else:
-                linked_decision = decisions[0] if decisions else None
-                if linked_decision is None:
-                    linked_decision = Decision(
-                        meeting_id=meeting.id,
-                        content="人工补录的待办事项",
-                        source_text="会议后人工补录。",
-                        confirmed=True,
+                if editable:
+                    with st.form(f"action_{action.id}"):
+                        content = st.text_area("任务内容", value=action.content, key=f"content_{action.id}")
+                        owner = st.text_input("负责人", value=action.owner, key=f"owner_{action.id}")
+                        department = st.text_input("责任部门", value=action.department, key=f"department_{action.id}")
+                        deadline = st.date_input("截止日期", value=action.deadline or date.today(), key=f"deadline_{action.id}")
+                        status = st.selectbox("状态", [item for item in STATUSES if item != "已逾期"], index=["待确认", "进行中", "已完成"].index(action.status if action.status in ["待确认", "进行中", "已完成"] else "进行中"), key=f"status_{action.id}")
+                        executive_left, executive_right = st.columns(2)
+                        with executive_left:
+                            category = st.selectbox("决策类型", ["执行", "战略", "预算", "项目", "风险", "人事"], index=["执行", "战略", "预算", "项目", "风险", "人事"].index(action.category if action.category in ["执行", "战略", "预算", "项目", "风险", "人事"] else "执行"), key=f"category_{action.id}")
+                            priority = st.selectbox("优先级", ["高", "中", "低"], index=["高", "中", "低"].index(action.priority if action.priority in ["高", "中", "低"] else "中"), key=f"priority_{action.id}")
+                            risk_level = st.selectbox("风险等级", ["高", "中", "低"], index=["高", "中", "低"].index(action.risk_level if action.risk_level in ["高", "中", "低"] else "低"), key=f"risk_{action.id}")
+                        with executive_right:
+                            progress_value = st.slider("完成进度", min_value=0, max_value=100, value=max(0, min(100, action.progress or 0)), format="%d%%", key=f"progress_{action.id}")
+                            impact_amount = st.number_input("影响金额（元，选填）", min_value=0.0, value=float(action.impact_amount or 0), step=10000.0, key=f"amount_{action.id}")
+                            next_report = st.date_input("下次汇报日期", value=action.next_report_at or deadline, key=f"report_{action.id}")
+                        saved = st.form_submit_button("保存修改")
+                    if saved:
+                        before = f"负责人={action.owner}；部门={action.department}；截止={action.deadline}；状态={action.status}；优先级={action.priority}；进度={action.progress}%"
+                        action.content = content.strip()
+                        action.owner = owner.strip() or "未指定"
+                        action.department = department.strip() or "未指定"
+                        action.deadline, action.status = deadline, status
+                        action.category, action.priority, action.risk_level = category, priority, risk_level
+                        action.progress = progress_value
+                        action.impact_amount = impact_amount or None
+                        action.next_report_at = next_report
+                        log_change(db, action, "人工更新", f"修改前：{before}。修改后：负责人={action.owner}；部门={action.department}；截止={action.deadline}；状态={action.status}；优先级={action.priority}；进度={action.progress}%")
+                        db.commit()
+                        st.success("已保存并记录操作历史。")
+                    if st.button("删除此任务", key=f"delete_{action.id}"):
+                        db.delete(action)
+                        db.commit()
+                        st.rerun()
+                else:
+                    st.markdown(f"**负责人**：{action.owner}（{action.department}）  ")
+                    st.markdown(f"**状态**：{action.status}｜**优先级**：{action.priority}｜**风险**：{action.risk_level}｜**进度**：{action.progress}%  ")
+                    st.markdown(f"**截止**：{action.deadline or '未设'}｜**下次汇报**：{action.next_report_at or '未设置'}")
+        if editable:
+            with st.form("new_action"):
+                st.markdown("**新增任务**")
+                content = st.text_input("新任务内容")
+                owner = st.text_input("新任务负责人")
+                department = st.text_input("责任部门")
+                deadline = st.date_input("新任务截止日期", value=date.today() + timedelta(days=7))
+                category = st.selectbox("决策类型", ["执行", "战略", "预算", "项目", "风险", "人事"], key="new_category")
+                priority = st.selectbox("优先级", ["高", "中", "低"], index=1, key="new_priority")
+                risk_level = st.selectbox("风险等级", ["高", "中", "低"], index=2, key="new_risk")
+                created = st.form_submit_button("新增任务")
+            if created:
+                if not content.strip():
+                    st.error("新任务内容不能为空。")
+                else:
+                    linked_decision = decisions[0] if decisions else None
+                    if linked_decision is None:
+                        linked_decision = Decision(
+                            meeting_id=meeting.id,
+                            content="人工补录的待办事项",
+                            source_text="会议后人工补录。",
+                            confirmed=True,
+                        )
+                        db.add(linked_decision)
+                        db.flush()
+                        log_decision_change(db, linked_decision, "人工新增", "为人工补录任务创建关联决策。")
+                    action = ActionItem(
+                        decision_id=linked_decision.id,
+                        content=content.strip(), owner=owner.strip() or "未指定",
+                        department=department.strip() or "未指定", deadline=deadline,
+                        next_report_at=deadline, category=category, priority=priority,
+                        risk_level=risk_level, status="待确认",
                     )
-                    db.add(linked_decision)
+                    db.add(action)
                     db.flush()
-                    log_decision_change(db, linked_decision, "人工新增", "为人工补录任务创建关联决策。")
-                action = ActionItem(
-                    decision_id=linked_decision.id,
-                    content=content.strip(), owner=owner.strip() or "未指定",
-                    department=department.strip() or "未指定", deadline=deadline,
-                    next_report_at=deadline, category=category, priority=priority,
-                    risk_level=risk_level, status="待确认",
-                )
-                db.add(action)
-                db.flush()
-                log_change(db, action, "人工新增", "用户手动新增了一条待办任务。")
-                db.commit()
-                st.success("新任务已创建。")
+                    log_change(db, action, "人工新增", "用户手动新增了一条待办任务。")
+                    db.commit()
+                    st.success("新任务已创建。")
+        else:
+            st.caption("当前为只读视图（高管账号）。如需新增/编辑任务，请使用秘书账号登录。")
         st.subheader("操作历史")
         decision_logs = db.scalars(select(DecisionLog).join(Decision).where(Decision.meeting_id == meeting.id).order_by(DecisionLog.created_at.desc())).all()
         for log in decision_logs:
@@ -1287,6 +1912,15 @@ def render_detail_page() -> None:
 def render_dashboard() -> None:
     st.header("决策追踪看板")
     st.caption("已逾期由系统根据截止日期自动计算；其他状态由人工确认与维护。")
+
+    # 若后台有正在进行的实时任务，看板自动刷新，无需等待语音结束即可看到新内容。
+    live = _get_live_meeting()
+    if live is not None and live.processing_status == "进行中":
+        _live_watch_dashboard(live.id)
+        return
+
+    if not can_edit():
+        st.info("当前为只读视图（高管账号）：可查看管理层概览、预警与趋势；编辑/删除请使用秘书账号登录。")
     with SessionLocal() as db:
         actions = db.scalars(select(ActionItem).order_by(ActionItem.updated_at.desc())).all()
         decisions = db.scalars(select(Decision)).all()
@@ -1305,6 +1939,57 @@ def render_dashboard() -> None:
         overview[3].metric("关联金额", format_amount(total_impact) if total_impact else "未填写")
         if high_priority or high_risk:
             st.warning("需管理层关注：" + "；".join(dict.fromkeys([item.content for item in high_priority + high_risk])))
+
+        # --- 预警：逾期 / 即将到期（体现"追踪"的主动性）---
+        today = date.today()
+        overdue = [a for a in actions if effective_status(a) == "已逾期"]
+        upcoming = [
+            a for a in actions
+            if a.deadline and a.deadline > today and (a.deadline - today).days <= 3
+            and effective_status(a) != "已完成"
+        ]
+        if overdue:
+            st.error("⚠️ 逾期事项（" + str(len(overdue)) + " 项）：" +
+                     "；".join(dict.fromkeys(a.content for a in overdue)))
+        if upcoming:
+            st.warning("⏰ 即将到期（3 天内，" + str(len(upcoming)) + " 项）：" +
+                       "；".join(dict.fromkeys(a.content for a in upcoming)))
+
+        # --- 趋势：每日新增任务数 / 完成率走势（决策落地时间线）---
+        from collections import defaultdict
+        day_total = defaultdict(int)
+        day_done = defaultdict(int)
+        for a in actions:
+            d = a.updated_at.date().isoformat()
+            day_total[d] += 1
+            if a.status == "已完成":
+                day_done[d] += 1
+        trend = [
+            {"日期": d, "新增任务": day_total[d],
+             "完成率(%)": round(day_done[d] / day_total[d] * 100) if day_total[d] else 0}
+            for d in sorted(day_total.keys())
+        ]
+        if trend:
+            st.subheader("决策落地趋势")
+            st.caption("按最近更新日期统计每日新增任务数与完成率，反映决策落地节奏。")
+            st.vega_lite_chart({
+                "mark": "bar",
+                "data": {"values": [{"日期": r["日期"], "新增任务": r["新增任务"]} for r in trend]},
+                "encoding": {
+                    "x": {"field": "日期", "type": "nominal", "sort": None},
+                    "y": {"field": "新增任务", "type": "quantitative"},
+                },
+                "width": "container",
+            }, use_container_width=True)
+            st.vega_lite_chart({
+                "mark": "line",
+                "data": {"values": [{"日期": r["日期"], "完成率(%)": r["完成率(%)"]} for r in trend]},
+                "encoding": {
+                    "x": {"field": "日期", "type": "nominal", "sort": None},
+                    "y": {"field": "完成率(%)", "type": "quantitative", "scale": {"domain": [0, 100]}},
+                },
+                "width": "container",
+            }, use_container_width=True)
         st.subheader("任务状态")
         columns = st.columns(4)
         for column, status in zip(columns, STATUSES):
@@ -1318,8 +2003,8 @@ def render_dashboard() -> None:
                         f"优先级：{action.priority}｜风险：{action.risk_level}｜进度：{action.progress}%  \n"
                         f"截止：{deadline}｜下次汇报：{action.next_report_at or '未设置'}"
                     )
-                    # 看板上的逐条删除入口（之前只能去「会议详情」逐条删）
-                    if st.button("删除此任务", key=f"dash_del_{action.id}", type="secondary"):
+                    # 看板上的逐条删除入口（秘书可操作；高管为只读）
+                    if can_edit() and st.button("删除此任务", key=f"dash_del_{action.id}", type="secondary"):
                         log_change(db, action, "人工删除", "在决策追踪看板中手动删除。")
                         db.delete(action)
                         db.commit()
@@ -1327,9 +2012,851 @@ def render_dashboard() -> None:
                         st.rerun()
 
 
+def _init_rt_session_state() -> None:
+    """初始化实时流式处理页面所需的 session_state 键。"""
+    defaults = {
+        "rt_title": "",
+        "rt_audio_path": None,
+        "rt_meeting_id": None,
+        "rt_processing": False,
+        "rt_error": None,
+        "rt_started": False,
+        "rt_source": "上传音频文件",
+        "rt_webrtc_mode": False,
+        "rt_internal_mode": False,
+        "rt_webrtc_stopped": False,
+        "rt_internal_stopped": False,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def _incremental_analyze(meeting_id: int, segments: list[SegmentPayload], llm_key: str) -> int:
+    """对当前已定稿段落做增量摘要/决策抽取并落库，返回新增决策数。"""
+    finalized = [s for s in segments if s.end_time and not s.text.rstrip().endswith("▍")]
+    if not finalized:
+        return 0
+
+    # 优先使用星火大模型；未配置或调用失败时，用规则兜底抽取，确保看板不为空。
+    if llm_key:
+        try:
+            llm = XunfeiIntelligenceService(llm_key)
+            summary, decisions = llm.analyze(finalized)
+        except Exception:
+            decisions = _rule_extract_decisions(finalized)
+            summary = "实时转写中（规则兜底抽取，星火大模型调用失败，已自动降级）。"
+    else:
+        decisions = _rule_extract_decisions(finalized)
+        summary = "实时转写中（规则兜底抽取，未配置星火大模型）。"
+
+    with SessionLocal() as db:
+        m = db.get(Meeting, meeting_id)
+        if m is None:
+            return 0
+        m.summary = summary
+        m.transcript = "\n".join(f"[{s.start_time}-{s.end_time}] {s.text}" for s in finalized)
+        added = _upsert_decisions(db, m, decisions, operation="实时流式抽取")
+        db.commit()
+    return added
+
+
+def _run_realtime_processing(
+    meeting_id: int,
+    audio_path: str,
+    app_id: str,
+    asr_key: str,
+    llm_key: str,
+) -> None:
+    """在后台线程中执行实时流式转写与增量决策抽取。
+
+    所有中间结果与最终结果均写入数据库，因此页面切换后仍能恢复进度；
+    任何异常都会写回 meeting.error_message，供前端展示，不再被静默吞掉。
+    """
+    try:
+        service = XunfeiRealtimeSpeechService(app_id, asr_key)
+        final_segments: list[SegmentPayload] = []
+        last_final_count = 0
+        last_analyze_ts = time.time()
+
+        for segments in service.transcribe_stream(audio_path):
+            final_segments = segments
+
+            with SessionLocal() as db:
+                m = db.get(Meeting, meeting_id)
+                if m is None:
+                    break
+                _persist_realtime_segments(db, m, segments)
+
+            final_count = len([s for s in segments if s.end_time and not s.text.rstrip().endswith("▍")])
+            now = time.time()
+            # 更积极地在转写过程中抽取决策：每出现一条新定稿且间隔>=4s，或距上次>=15s 即抽取一次，
+            # 这样决策追踪看板能在语音尚未结束时就开始出现内容。
+            if (final_count - last_final_count >= 1 and now - last_analyze_ts >= 4) or (now - last_analyze_ts >= 15):
+                _incremental_analyze(meeting_id, segments, llm_key)
+                last_final_count = final_count
+                last_analyze_ts = now
+
+            # 每一帧都短暂让出时间片，避免后台线程长时间占用 GIL 影响前端响应。
+            time.sleep(0.001)
+
+        # 最终定稿
+        with SessionLocal() as db:
+            m = db.get(Meeting, meeting_id)
+            if m is None:
+                return
+            finalized_all = [s for s in final_segments if s.end_time and not s.text.rstrip().endswith("▍")]
+            if not finalized_all:
+                finalized_all = final_segments
+
+            # 没有识别到任何语音：给出友好提示，不再显示 RuntimeError
+            if not finalized_all:
+                hint = "未识别到语音内容。请确认音频文件包含清晰人声、格式为 mp3/wav/m4a，或改用「麦克风录音」方式重试。"
+                m.summary = hint
+                m.transcript = ""
+                m.error_message = hint
+                m.processing_status = "已完成"
+                db.commit()
+                return
+
+            # 优先星火大模型；未配置或失败时规则兜底，确保决策看板一定有任务。
+            if llm_key:
+                try:
+                    llm = XunfeiIntelligenceService(llm_key)
+                    summary, decisions = llm.analyze(finalized_all)
+                    operation = "实时流式抽取（定稿）"
+                except Exception as exc:
+                    decisions = _rule_extract_decisions(finalized_all)
+                    summary = f"最终纪要生成未成功：{exc}。已使用规则兜底抽取待确认任务。"
+                    operation = "实时流式抽取（规则兜底）"
+            else:
+                decisions = _rule_extract_decisions(finalized_all)
+                summary = "未配置星火大模型，已使用规则兜底抽取待确认任务。"
+                operation = "实时流式抽取（规则兜底）"
+
+            m.summary = summary
+            m.transcript = "\n".join(f"[{s.start_time}-{s.end_time}] {s.text}" for s in finalized_all)
+            _upsert_decisions(db, m, decisions, operation=operation)
+            _persist_realtime_segments(db, m, finalized_all)
+            m.processing_status = "已完成"
+            db.commit()
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        with SessionLocal() as db:
+            m = db.get(Meeting, meeting_id)
+            if m is not None:
+                m.processing_status = "已完成"
+                m.error_message = err
+                m.summary = f"实时处理失败：{err}（部分转写内容可能已保存，可前往会议详情查看）。"
+                db.commit()
+
+
+def _run_webrtc_realtime_processing(
+    meeting_id: int,
+    app_id: str,
+    asr_key: str,
+    llm_key: str,
+) -> None:
+    """在后台线程中执行 WebRTC 麦克风实时流式转写与增量决策抽取。
+
+    音频来自浏览器麦克风，通过全局队列 _WEBRTC_AUDIO_QUEUE 实时送入讯飞 RTASR；
+    前端可边录音边看到识别文字与决策。异常会写回 meeting.error_message。
+    """
+    try:
+        # 清空残留音频，避免把上次的静音/噪声推入新识别任务；同时重置输入统计与停止信号
+        while not _WEBRTC_AUDIO_QUEUE.empty():
+            try:
+                _WEBRTC_AUDIO_QUEUE.get_nowait()
+            except queue.Empty:
+                break
+        _WEBRTC_STOP_EVENT.clear()
+        with _WEBRTC_AUDIO_STATS_LOCK:
+            _WEBRTC_AUDIO_STATS.update({"bytes": 0, "rms_max": 0.0, "frames": 0, "sample_rate": 0, "channels": 0})
+        _start_webrtc_debug_wav()
+
+        service = XunfeiRealtimeSpeechService(app_id, asr_key)
+        final_segments: list[SegmentPayload] = []
+        last_final_count = 0
+        last_analyze_ts = time.time()
+
+        for segments in service.transcribe_stream_from_queue(_WEBRTC_AUDIO_QUEUE, stop_event=_WEBRTC_STOP_EVENT):
+            final_segments = segments
+
+            with SessionLocal() as db:
+                m = db.get(Meeting, meeting_id)
+                if m is None:
+                    break
+                _persist_realtime_segments(db, m, segments)
+
+            final_count = len([s for s in segments if s.end_time and not s.text.rstrip().endswith("▍")])
+            now = time.time()
+            if (final_count - last_final_count >= 1 and now - last_analyze_ts >= 4) or (now - last_analyze_ts >= 15):
+                _incremental_analyze(meeting_id, segments, llm_key)
+                last_final_count = final_count
+                last_analyze_ts = now
+
+            time.sleep(0.001)
+
+        # 最终定稿（与文件流式版本保持一致）
+        with SessionLocal() as db:
+            m = db.get(Meeting, meeting_id)
+            if m is None:
+                return
+            finalized_all = [s for s in final_segments if s.end_time and not s.text.rstrip().endswith("▍")]
+            if not finalized_all:
+                finalized_all = final_segments
+
+            # 没有识别到任何语音：根据音频输入情况给出友好提示，不再显示 RuntimeError
+            if not finalized_all:
+                with _WEBRTC_AUDIO_STATS_LOCK:
+                    total_bytes = _WEBRTC_AUDIO_STATS["bytes"]
+                    rms_max = _WEBRTC_AUDIO_STATS["rms_max"]
+                if total_bytes == 0:
+                    hint = "未收到麦克风音频。当前浏览器/设备可能未检测到麦克风、麦克风被禁用，或用户未授权。请改用「上传音频文件」方式。"
+                elif rms_max < 50:
+                    hint = "检测到的麦克风音量过低（接近静音），未识别到有效语音。请检查麦克风是否正常工作，或改用「上传音频文件」方式。"
+                else:
+                    hint = "未识别到语音内容。请确认发音清晰、环境噪声较小、网络正常，或改用「上传音频文件」方式。"
+                m.summary = hint
+                m.transcript = ""
+                m.error_message = hint
+                m.processing_status = "已完成"
+                db.commit()
+                return
+
+            if llm_key:
+                try:
+                    llm = XunfeiIntelligenceService(llm_key)
+                    summary, decisions = llm.analyze(finalized_all)
+                    operation = "实时流式抽取（定稿）"
+                except Exception as exc:
+                    decisions = _rule_extract_decisions(finalized_all)
+                    summary = f"最终纪要生成未成功：{exc}。已使用规则兜底抽取待确认任务。"
+                    operation = "实时流式抽取（规则兜底）"
+            else:
+                decisions = _rule_extract_decisions(finalized_all)
+                summary = "未配置星火大模型，已使用规则兜底抽取待确认任务。"
+                operation = "实时流式抽取（规则兜底）"
+
+            m.summary = summary
+            m.transcript = "\n".join(f"[{s.start_time}-{s.end_time}] {s.text}" for s in finalized_all)
+            _upsert_decisions(db, m, decisions, operation=operation)
+            _persist_realtime_segments(db, m, finalized_all)
+            m.processing_status = "已完成"
+            db.commit()
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        with SessionLocal() as db:
+            m = db.get(Meeting, meeting_id)
+            if m is not None:
+                m.processing_status = "已完成"
+                m.error_message = err
+                m.summary = f"实时处理失败：{err}（部分转写内容可能已保存，可前往会议详情查看）。"
+                db.commit()
+    finally:
+        _close_webrtc_debug_wav()
+
+
+def _get_live_meeting() -> Meeting | None:
+    """返回当前实时任务对应的 Meeting（若 session 中记录了进行中/刚完成的任务）。"""
+    active_id = st.session_state.get("rt_meeting_id")
+    if not active_id:
+        return None
+    with SessionLocal() as db:
+        return db.get(Meeting, active_id)
+
+
+def _render_realtime_result(meeting: Meeting, llm_key: str) -> None:
+    """渲染已完成（或失败）的实时流式会议结果（静态，可交互）。"""
+    if meeting.error_message:
+        st.error(f"实时处理未能完成：{meeting.error_message}")
+
+    with SessionLocal() as db:
+        segments = db.scalars(
+            select(TranscriptSegment)
+            .where(TranscriptSegment.meeting_id == meeting.id)
+            .order_by(TranscriptSegment.sequence)
+        ).all()
+        decisions = db.scalars(select(Decision).where(Decision.meeting_id == meeting.id)).all()
+        actions = db.scalars(
+            select(ActionItem)
+            .join(Decision, Decision.id == ActionItem.decision_id)
+            .where(Decision.meeting_id == meeting.id)
+        ).all()
+
+    final_count = len([s for s in segments if not s.is_partial])
+    if final_count == 0:
+        st.warning(f"会议「{meeting.title}」处理完成，但未识别到有效语音片段。{meeting.error_message or '请检查音频来源或改用其他录音方式。'}")
+    else:
+        st.success(f"会议「{meeting.title}」处理完成，共识别 {final_count} 个片段。可前往「决策追踪看板」或「会议详情」查看与维护。")
+
+    if segments:
+        st.subheader("实时转写内容")
+        parts = []
+        for seg in segments:
+            if seg.is_partial:
+                parts.append(f"**[{seg.start_time}]** *{seg.text}*  \n_(识别中…)_")
+            else:
+                end = seg.end_time or ""
+                parts.append(f"**[{seg.start_time}-{end}]** {seg.text}")
+        st.markdown("\n\n".join(parts))
+    else:
+        st.info("本次未保存到转写内容（可能音频无有效语音或处理中断）。")
+
+    if decisions:
+        st.subheader(f"已抽取决策/任务（{len(decisions)} 条）")
+        for idx, decision in enumerate(decisions, start=1):
+            st.markdown(f"**{idx}.** {decision.content}")
+            related = [a for a in actions if a.decision_id == decision.id]
+            for action in related:
+                st.markdown(f"   - 任务：{action.content}（负责人：{action.owner or '未分配'}）")
+    else:
+        st.info("未抽取到明确的决策/任务。可在「会议详情」中手动补录。")
+
+    if st.button("开始新的实时处理", type="primary", key="rt_new"):
+        st.session_state.rt_meeting_id = None
+        st.session_state.rt_processing = False
+        st.session_state.rt_audio_path = None
+        st.session_state.rt_title = ""
+        st.session_state.rt_started = False
+        st.session_state.rt_webrtc_mode = False
+        st.session_state.rt_internal_mode = False
+        st.session_state.rt_webrtc_stopped = False
+        st.session_state.rt_internal_stopped = False
+        st.rerun()
+
+
+def _render_webrtc_controls() -> object | None:
+    """渲染 streamlit-webrtc 麦克风组件，返回其上下文对象。"""
+    if not _STREAMLIT_WEBRTC_OK:
+        st.error("streamlit-webrtc 未正确加载，无法使用麦克风实时录音。请改用「上传音频文件」或检查依赖安装。")
+        return None
+    try:
+        ctx = webrtc_streamer(
+            key="rt-webrtc-mic",
+            mode=WebRtcMode.SENDONLY,
+            audio_processor_factory=WebRTCAudioProcessor,
+            rtc_configuration=RTCConfiguration(
+                {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+            ),
+            media_stream_constraints={"audio": True, "video": False},
+        )
+        return ctx
+    except Exception as exc:
+        st.error(f"初始化麦克风组件失败：{exc}")
+        return None
+
+
+def _live_watch_realtime(
+    meeting_id: int, llm_key: str, *, webrtc_mode: bool = False, internal_mode: bool = False
+) -> None:
+    """在「实时流式处理」页上进行「边识别边看」的实时刷新。
+
+    后台线程持续把转写/决策写入数据库；本函数每 ~1.5 秒通过 streamlit-autorefresh
+    触发一次页面重绘，因此无需等待整段语音结束即可看到部分转写与已抽取的决策。
+    使用 autorefresh 取代 while+time.sleep+st.empty，并用 st.text/st.write 等简单元素
+    替代复杂 Markdown，可显著降低 React removeChild 报错概率。
+    WebRTC 模式下会在顶部持续渲染麦克风组件，保证音频流不中断。
+    系统内部音频模式下显示停止按钮。
+    切换到其他页面会中断本页刷新（但后台处理继续），在目标页面同样会实时刷新。
+    """
+    # WebRTC 模式：持续渲染麦克风控件，才能保持音频采集；提供显式「停止」按钮最可靠
+    if webrtc_mode:
+        if not st.session_state.get("rt_webrtc_stopped"):
+            ctx = _render_webrtc_controls()
+            # 显式「停止麦克风录音」按钮：点击即立即停止识别，不依赖 webrtc_streamer 内部状态
+            if st.button("⏹ 停止麦克风录音", key="rt_webrtc_stop_btn", type="primary"):
+                _WEBRTC_STOP_EVENT.set()
+                try:
+                    _WEBRTC_AUDIO_QUEUE.put(None, timeout=0.2)
+                except queue.Full:
+                    pass
+                st.session_state.rt_webrtc_stopped = True
+                st.rerun()
+            # 兜底：检测到 webrtc_streamer 自带的 STOP 导致不 playing 时也停止
+            if ctx is not None and not ctx.state.playing and st.session_state.get("rt_started"):
+                try:
+                    _WEBRTC_AUDIO_QUEUE.put(None, timeout=0.2)
+                except queue.Full:
+                    pass
+                _WEBRTC_STOP_EVENT.set()
+                st.session_state.rt_webrtc_stopped = True
+        else:
+            st.info("麦克风已停止，正在等待识别收尾…")
+
+    # 系统内部音频模式：提供显式「停止录音」按钮，发送结束信号
+    if internal_mode:
+        if st.session_state.get("rt_started") and not st.session_state.get("rt_internal_stopped"):
+            st.info("🔴 正在采集系统内部音频…识别结果会逐句出现在下方。")
+            if st.button("停止内部录音", key="rt_internal_stop_live"):
+                _INTERNAL_AUDIO_STOP_EVENT.set()
+                try:
+                    _INTERNAL_AUDIO_QUEUE.put(None, timeout=0.2)
+                except queue.Full:
+                    pass
+                st.session_state.rt_internal_stopped = True
+                st.rerun()
+        else:
+            st.info("系统内部音频已停止，正在等待识别收尾…")
+
+    with SessionLocal() as db:
+        m = db.get(Meeting, meeting_id)
+        if m is None:
+            st.error("未找到对应的实时会议记录。")
+            return
+        segments = db.scalars(
+            select(TranscriptSegment)
+            .where(TranscriptSegment.meeting_id == meeting_id)
+            .order_by(TranscriptSegment.sequence)
+        ).all()
+        decisions = db.scalars(select(Decision).where(Decision.meeting_id == meeting_id)).all()
+        actions = db.scalars(
+            select(ActionItem)
+            .join(Decision, Decision.id == ActionItem.decision_id)
+            .where(Decision.meeting_id == meeting_id)
+        ).all()
+        status = m.processing_status
+        error = m.error_message
+
+    st.markdown("---")
+    if error:
+        st.error(f"实时处理出错：{error}")
+    elif status == "进行中":
+        if internal_mode:
+            hint = "点击上方「停止内部录音」结束采集"
+            stats = _INTERNAL_AUDIO_STATS
+            stats_lock = _INTERNAL_AUDIO_STATS_LOCK
+            label = "系统内部音频"
+        elif webrtc_mode:
+            hint = "点击上方「STOP」结束录音"
+            stats = _WEBRTC_AUDIO_STATS
+            stats_lock = _WEBRTC_AUDIO_STATS_LOCK
+            label = "麦克风"
+        else:
+            hint = "可切换到其他页面，后台继续识别"
+            stats = None
+            stats_lock = None
+            label = "文件"
+        st.info(f"🔴 正在实时识别「{m.title}」…（{hint}；转写与决策会逐句出现）")
+        # 实时音频诊断：帮助用户判断麦克风/内部音频是否真的收到了声音
+        if stats_lock is not None:
+            with stats_lock:
+                total_bytes = stats["bytes"]
+                frames = stats["frames"]
+                rms_max = stats["rms_max"]
+                sample_rate = stats.get("sample_rate", 0)
+                channels = stats.get("channels", 0)
+            duration = total_bytes / 32000 if total_bytes else 0  # 16kHz mono 16bit = 32000 bytes/s
+            st.caption(
+                f"[{label}诊断] 已接收音频：{total_bytes} 字节（约 {duration:.1f} 秒）｜"
+                f"帧数：{frames}｜原始采样率：{sample_rate} Hz｜原始声道：{channels}｜"
+                f"最大 RMS：{rms_max:.1f}（低于 50 通常表示静音/未授权）"
+            )
+            if _WEBRTC_DEBUG_PATH and webrtc_mode:
+                st.caption(f"调试录音文件：{_WEBRTC_DEBUG_PATH}")
+    else:
+        st.success(f"✅ 会议「{m.title}」处理完成")
+
+    # 转写内容：用 st.text 纯文本展示，避免复杂 Markdown 导致 React DOM 不匹配
+    st.subheader("实时转写内容")
+    if not segments:
+        st.caption("正在等待首个识别结果…")
+    else:
+        lines = []
+        for seg in segments:
+            if seg.is_partial:
+                lines.append(f"[{seg.start_time}] {seg.text}  (识别中…)")
+            else:
+                end = seg.end_time or ""
+                lines.append(f"[{seg.start_time}-{end}] {seg.text}")
+        st.text("\n".join(lines))
+
+    # 决策/任务：用简单列表展示
+    st.subheader("已抽取决策/任务")
+    if not decisions:
+        st.caption("尚未抽取到决策/任务，继续识别中…")
+    else:
+        for idx, decision in enumerate(decisions, start=1):
+            st.write(f"{idx}. {decision.content}")
+            for action in actions:
+                if action.decision_id == decision.id:
+                    st.write(f"   - 任务：{action.content}（负责人：{action.owner or '未分配'}）")
+
+    if status == "进行中":
+        # 固定 key，避免 meeting_id 变化或动态 key 导致组件重建时报 removeChild
+        st_autorefresh(interval=1500, limit=None, key="rt_autorefresh")
+    else:
+        # 处理完成/失败后，自动切到结果视图（下一次 rerun 时 _get_live_meeting 会进入 _render_realtime_result）
+        st.rerun()
+
+
+def _live_watch_dashboard(meeting_id: int) -> None:
+    """在「决策追踪看板」上对进行中的实时任务做自动刷新，让看板在语音未结束时就有内容。
+
+    改用 streamlit-autorefresh 替代 while+time.sleep+st.empty，并用简单文本元素避免 React 报错。
+    """
+    with SessionLocal() as db:
+        m = db.get(Meeting, meeting_id)
+        status = m.processing_status if m else "已完成"
+        segments = db.scalars(
+            select(TranscriptSegment).where(TranscriptSegment.meeting_id == meeting_id)
+        ).all()
+        decisions = db.scalars(select(Decision).where(Decision.meeting_id == meeting_id)).all()
+        actions = db.scalars(
+            select(ActionItem)
+            .join(Decision, Decision.id == ActionItem.decision_id)
+            .where(Decision.meeting_id == meeting_id)
+        ).all()
+
+    n_final = len([s for s in segments if not s.is_partial])
+    n_partial = len([s for s in segments if s.is_partial])
+    st.info(
+        f"🔴 实时处理中：已识别 {n_final} 个片段（{n_partial} 句识别中），"
+        f"已抽取 {len(decisions)} 条决策 / {len(actions)} 条任务。"
+    )
+    st.caption("看板每 1.5 秒自动刷新；切换页面可前往其他界面查看，处理完成后看板自动更新为完整视图。")
+
+    if decisions:
+        st.write("实时抽取的决策/任务：")
+        for idx, d in enumerate(decisions, start=1):
+            st.write(f"{idx}. {d.content}")
+
+    if status == "进行中":
+        st_autorefresh(interval=1500, limit=None, key="dash_autorefresh")
+    else:
+        st.rerun()
+
+
+def _start_realtime_processing(app_id: str, asr_key: str, llm_key: str) -> None:
+    """启动文件/录音实时流式识别后台线程，并把当前 meeting 切到 live 视图。"""
+    audio_path = st.session_state.rt_audio_path
+    title = st.session_state.get("rt_title", "")
+    with SessionLocal() as db:
+        meeting = Meeting(
+            title=title.strip() or "实时流式会议",
+            audio_path=audio_path,
+            processing_status="进行中",
+            summary="实时转写进行中…",
+            transcript="",
+            error_message="",
+        )
+        db.add(meeting)
+        db.commit()
+        db.refresh(meeting)
+
+    st.session_state.rt_meeting_id = meeting.id
+    st.session_state.rt_processing = True
+    st.session_state.rt_error = None
+    st.session_state.rt_started = True
+    st.session_state.rt_webrtc_mode = False
+    st.session_state.rt_webrtc_stopped = False
+
+    thread = threading.Thread(
+        target=_run_realtime_processing,
+        args=(meeting.id, audio_path, app_id, asr_key, llm_key),
+        daemon=True,
+    )
+    thread.start()
+
+
+def _start_webrtc_realtime_processing(app_id: str, asr_key: str, llm_key: str) -> None:
+    """启动 WebRTC 麦克风实时流式识别后台线程。"""
+    title = st.session_state.get("rt_title", "")
+    with SessionLocal() as db:
+        meeting = Meeting(
+            title=title.strip() or "实时麦克风会议",
+            audio_path=None,
+            processing_status="进行中",
+            summary="实时麦克风转写进行中…",
+            transcript="",
+            error_message="",
+        )
+        db.add(meeting)
+        db.commit()
+        db.refresh(meeting)
+
+    st.session_state.rt_meeting_id = meeting.id
+    st.session_state.rt_processing = True
+    st.session_state.rt_error = None
+    st.session_state.rt_started = True
+    st.session_state.rt_webrtc_mode = True
+    st.session_state.rt_webrtc_stopped = False
+
+    # 提前开启本地调试录音，确保从麦克风收到的第一帧就能被记录
+    _start_webrtc_debug_wav()
+
+    thread = threading.Thread(
+        target=_run_webrtc_realtime_processing,
+        args=(meeting.id, app_id, asr_key, llm_key),
+        daemon=True,
+    )
+    thread.start()
+
+
+def _run_internal_realtime_processing(
+    meeting_id: int,
+    device_index: int,
+    app_id: str,
+    asr_key: str,
+    llm_key: str,
+) -> None:
+    """在后台线程中执行系统内部音频实时流式转写与增量决策抽取。
+
+    音频来自本机声卡回环/虚拟音频设备（通过 sounddevice 采集），
+    以 16kHz 单声道 int16 PCM 推入 _INTERNAL_AUDIO_QUEUE，由讯飞 RTASR 实时识别。
+    异常会写回 meeting.error_message。
+    """
+    try:
+        import sounddevice as sd
+
+        # 清空残留音频，避免把上次的静音/噪声推入新识别任务
+        while not _INTERNAL_AUDIO_QUEUE.empty():
+            try:
+                _INTERNAL_AUDIO_QUEUE.get_nowait()
+            except queue.Empty:
+                break
+        _INTERNAL_AUDIO_STOP_EVENT.clear()
+        with _INTERNAL_AUDIO_STATS_LOCK:
+            _INTERNAL_AUDIO_STATS.update({"bytes": 0, "rms_max": 0.0, "frames": 0})
+
+        stream = sd.InputStream(
+            samplerate=16000,
+            channels=1,
+            dtype="int16",
+            callback=_internal_audio_callback,
+            device=device_index,
+            blocksize=None,  # 让 PortAudio 自动选择合适块大小，避免某些设备不支持 640 样本
+        )
+
+        with stream:
+            service = XunfeiRealtimeSpeechService(app_id, asr_key)
+            final_segments: list[SegmentPayload] = []
+            last_final_count = 0
+            last_analyze_ts = time.time()
+
+            for segments in service.transcribe_stream_from_queue(_INTERNAL_AUDIO_QUEUE, stop_event=_INTERNAL_AUDIO_STOP_EVENT):
+                final_segments = segments
+
+                with SessionLocal() as db:
+                    m = db.get(Meeting, meeting_id)
+                    if m is None:
+                        break
+                    _persist_realtime_segments(db, m, segments)
+
+                final_count = len([s for s in segments if s.end_time and not s.text.rstrip().endswith("▍")])
+                now = time.time()
+                if (final_count - last_final_count >= 1 and now - last_analyze_ts >= 4) or (now - last_analyze_ts >= 15):
+                    _incremental_analyze(meeting_id, segments, llm_key)
+                    last_final_count = final_count
+                    last_analyze_ts = now
+
+                time.sleep(0.001)
+
+        # 最终定稿（与 WebRTC/文件流式版本保持一致）
+        with SessionLocal() as db:
+            m = db.get(Meeting, meeting_id)
+            if m is None:
+                return
+            finalized_all = [s for s in final_segments if s.end_time and not s.text.rstrip().endswith("▍")]
+            if not finalized_all:
+                finalized_all = final_segments
+
+            # 没有识别到任何语音：根据音频输入情况给出友好提示
+            if not finalized_all:
+                with _INTERNAL_AUDIO_STATS_LOCK:
+                    total_bytes = _INTERNAL_AUDIO_STATS["bytes"]
+                    rms_max = _INTERNAL_AUDIO_STATS["rms_max"]
+                if total_bytes == 0:
+                    hint = "未收到系统内部音频。请确认已选择正确的回环/虚拟音频设备，或改用「上传音频文件」方式。"
+                elif rms_max < 50:
+                    hint = "检测到的系统内部音频音量过低（接近静音），未识别到有效语音。请检查设备是否正在播放声音，或改用「上传音频文件」方式。"
+                else:
+                    hint = "未识别到语音内容。请确认所选设备有声音输出、发音清晰、网络正常，或改用「上传音频文件」方式。"
+                m.summary = hint
+                m.transcript = ""
+                m.error_message = hint
+                m.processing_status = "已完成"
+                db.commit()
+                return
+
+            if llm_key:
+                try:
+                    llm = XunfeiIntelligenceService(llm_key)
+                    summary, decisions = llm.analyze(finalized_all)
+                    operation = "实时流式抽取（定稿）"
+                except Exception as exc:
+                    decisions = _rule_extract_decisions(finalized_all)
+                    summary = f"最终纪要生成未成功：{exc}。已使用规则兜底抽取待确认任务。"
+                    operation = "实时流式抽取（规则兜底）"
+            else:
+                decisions = _rule_extract_decisions(finalized_all)
+                summary = "未配置星火大模型，已使用规则兜底抽取待确认任务。"
+                operation = "实时流式抽取（规则兜底）"
+
+            m.summary = summary
+            m.transcript = "\n".join(f"[{s.start_time}-{s.end_time}] {s.text}" for s in finalized_all)
+            _upsert_decisions(db, m, decisions, operation=operation)
+            _persist_realtime_segments(db, m, finalized_all)
+            m.processing_status = "已完成"
+            db.commit()
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        with SessionLocal() as db:
+            m = db.get(Meeting, meeting_id)
+            if m is not None:
+                m.processing_status = "已完成"
+                m.error_message = err
+                m.summary = f"实时处理失败：{err}（部分转写内容可能已保存，可前往会议详情查看）。"
+                db.commit()
+
+
+def _start_internal_realtime_processing(device_index: int, app_id: str, asr_key: str, llm_key: str) -> None:
+    """启动系统内部音频实时流式识别后台线程。"""
+    title = st.session_state.get("rt_title", "")
+    with SessionLocal() as db:
+        meeting = Meeting(
+            title=title.strip() or "实时内部音频会议",
+            audio_path=None,
+            processing_status="进行中",
+            summary="实时内部音频转写进行中…",
+            transcript="",
+            error_message="",
+        )
+        db.add(meeting)
+        db.commit()
+        db.refresh(meeting)
+
+    st.session_state.rt_meeting_id = meeting.id
+    st.session_state.rt_processing = True
+    st.session_state.rt_error = None
+    st.session_state.rt_started = True
+    st.session_state.rt_webrtc_mode = False
+    st.session_state.rt_internal_mode = True
+    st.session_state.rt_webrtc_stopped = False
+
+    thread = threading.Thread(
+        target=_run_internal_realtime_processing,
+        args=(meeting.id, device_index, app_id, asr_key, llm_key),
+        daemon=True,
+    )
+    thread.start()
+
+
+def _handle_rt_file_input() -> None:
+    """处理音频文件上传，并将文件路径持久化到 session_state。"""
+    if st.session_state.rt_audio_path:
+        st.info(f"已选择音频：{Path(st.session_state.rt_audio_path).name}")
+        if st.button("重新选择"):
+            st.session_state.rt_audio_path = None
+            st.session_state.rt_started = False
+            st.session_state.rt_webrtc_mode = False
+            st.session_state.rt_internal_mode = False
+            st.rerun()
+    else:
+        upload = st.file_uploader("选择音频文件", type=["mp3", "wav", "m4a"], key="rt_upload")
+        if upload:
+            suffix = Path(upload.name).suffix
+            dest = UPLOAD_DIR / f"rt_{uuid.uuid4().hex[:10]}{suffix}"
+            dest.write_bytes(upload.getbuffer())
+            st.session_state.rt_audio_path = str(dest)
+            st.session_state.rt_started = False
+            st.session_state.rt_webrtc_mode = False
+            st.session_state.rt_internal_mode = False
+            st.rerun()
+
+
+def _render_webrtc_input(app_id: str, asr_key: str, llm_key: str) -> None:
+    """渲染 WebRTC 麦克风输入：用户点击 START 后，边录音边启动实时识别。
+
+    若 streamlit-webrtc 未安装、浏览器无麦克风或用户拒绝授权，均给出明确提示。
+    """
+    if not _STREAMLIT_WEBRTC_OK:
+        st.warning(
+            "麦克风实时录音组件未就绪（streamlit-webrtc 未安装或初始化失败）。"
+            "请改用「上传音频文件」方式，或执行：pip install streamlit-webrtc"
+        )
+        return
+
+    ctx = _render_webrtc_controls()
+    if ctx is None:
+        st.warning("麦克风组件初始化失败。请检查设备麦克风，或改用「上传音频文件」。")
+        return
+
+    # 用户已点击 START 开始采集：启动识别后台线程
+    if ctx.state.playing:
+        if not st.session_state.get("rt_started"):
+            _start_webrtc_realtime_processing(app_id, asr_key, llm_key)
+            st.rerun()
+        else:
+            st.info("🎙️ 麦克风采集中…识别结果会逐句出现在下方。")
+    else:
+        st.info("请点击上方「START」开启麦克风，即可边说话边出文字；说完后点击「STOP」结束。")
+        st.caption(
+            "提示：若上方未出现 START 按钮，或提示「无法访问麦克风」，"
+            "说明当前浏览器/设备未检测到麦克风或已被禁用。请改用「上传音频文件」方式。"
+        )
+
+
+def _render_internal_audio_input(app_id: str, asr_key: str, llm_key: str) -> None:
+    """渲染系统内部音频（声卡回环/虚拟声卡）输入：无需实体麦克风即可录音识别。
+
+    使用 sounddevice 在服务端直接采集本机音频输入设备，把 16kHz 单声道 int16 PCM
+    推入 _INTERNAL_AUDIO_QUEUE，由讯飞 RTASR 实时识别。
+    """
+    try:
+        import sounddevice as sd
+    except Exception:
+        st.warning(
+            "系统内部音频录制组件未就绪（sounddevice 未安装或初始化失败）。"
+            "请改用「上传音频文件」方式，或执行：pip install sounddevice"
+        )
+        return
+
+    devices = _list_input_audio_devices()
+    if not devices:
+        st.warning(
+            "未检测到任何音频输入设备，无法使用系统内部音频录制。"
+            "请改用「上传音频文件」方式，或在系统中启用/安装虚拟声卡（如 VB-CABLE、BlackHole、立体声混音）。"
+        )
+        return
+
+    loopback_candidates = [d for d in devices if d.get("is_loopback")]
+    default_device = loopback_candidates[0] if loopback_candidates else devices[0]
+    default_index = int(default_device["index"])
+    option_labels = {f"{d['name']} (设备 {d['index']})": int(d["index"]) for d in devices}
+    label_list = list(option_labels.keys())
+    default_label = next(
+        (lab for lab, idx in option_labels.items() if idx == default_index),
+        label_list[0],
+    )
+    selected_label = st.selectbox(
+        "选择音频采集设备",
+        label_list,
+        index=label_list.index(default_label),
+        key="rt_internal_device",
+    )
+    selected_index = option_labels[selected_label]
+
+    if loopback_candidates and selected_index == default_index:
+        st.caption(f"已自动选择疑似回环/内部音频设备：{selected_label}")
+    else:
+        st.caption(
+            "提示：若要选择系统内部音频（如立体声混音/Stereo Mix），请从列表中挑选对应设备；"
+            "若无该设备，可先安装虚拟声卡（如 VB-CABLE / BlackHole）并重启浏览器。"
+        )
+
+    if st.button("开始内部录音", type="primary", key="rt_internal_start"):
+        _start_internal_realtime_processing(selected_index, app_id, asr_key, llm_key)
+        st.rerun()
+
+
 def render_realtime_page() -> None:
     st.header("实时流式处理")
-    st.caption("音频以流式方式推送到讯飞实时语音转写引擎，文字随音频实时返回并显示在屏幕上。")
+    st.caption(
+        "上传音频或录音后，系统将音频以流式方式推送到讯飞实时语音转写引擎，"
+        "文字随音频**逐句实时出现（无需等待整段结束）**；转写的同时系统会持续抽取决策与待办并写入数据库，"
+        "可在本页或「决策追踪看板」同步查看。处理过程中可自由切换页面，后台任务不会中断。"
+    )
 
     app_id = os.getenv("IFLYTEK_APP_ID", "").strip()
     asr_key = os.getenv("IFLYTEK_ASR_SECRET_KEY", "").strip()
@@ -1339,140 +2866,112 @@ def render_realtime_page() -> None:
         st.error("实时流式处理需要讯飞配置（IFLYTEK_APP_ID + IFLYTEK_ASR_SECRET_KEY）。请在控制台开通「实时语音转写」服务后设置环境变量。")
         return
 
-    title = st.text_input("会议标题", placeholder="例如：周度产品评审会", key="rt_title")
-    source = st.radio("音频来源", ["上传音频文件", "麦克风录音"], horizontal=True)
+    _init_rt_session_state()
 
-    audio_path: str | None = None
-    if source == "上传音频文件":
-        upload = st.file_uploader("选择音频文件", type=["mp3", "wav", "m4a"], key="rt_upload")
-        if upload:
-            suffix = Path(upload.name).suffix
-            dest = UPLOAD_DIR / f"rt_{uuid.uuid4().hex[:10]}{suffix}"
-            dest.write_bytes(upload.getbuffer())
-            audio_path = str(dest)
-    else:
-        audio_val = st.audio_input("点击录音", key="rt_mic")
-        if audio_val:
-            dest = UPLOAD_DIR / f"rt_{uuid.uuid4().hex[:10]}.wav"
-            dest.write_bytes(audio_val.getbuffer())
-            audio_path = str(dest)
+    st.text_input("会议标题", placeholder="例如：周度产品评审会", key="rt_title")
+    source = st.radio(
+        "音频来源",
+        ["上传音频文件", "麦克风录音", "系统内部音频（无需麦克风）"],
+        horizontal=True,
+        key="rt_source",
+    )
 
-    if not audio_path:
-        st.info("请选择音频文件或录制音频后点击下方按钮开始处理。")
+    # 若存在实时任务（进行中或刚完成），优先展示其进度/结果，避免页面切换后丢失上下文。
+    live = _get_live_meeting()
+    if live is not None:
+        webrtc_mode = st.session_state.get("rt_webrtc_mode", False)
+        internal_mode = st.session_state.get("rt_internal_mode", False)
+        if live.processing_status == "进行中":
+            _live_watch_realtime(live.id, llm_key, webrtc_mode=webrtc_mode, internal_mode=internal_mode)
+        else:
+            _render_realtime_result(live, llm_key)
         return
 
-    if not st.button("开始实时流式处理", type="primary"):
+    if source == "麦克风录音":
+        _render_webrtc_input(app_id, asr_key, llm_key)
         return
 
-    # --- Real-time streaming ASR ---
-    service = XunfeiRealtimeSpeechService(app_id, asr_key)
-    transcript_box = st.empty()
-    status_box = st.empty()
-    progress = st.progress(0, text="正在连接讯飞实时语音转写服务…")
-
-    final_segments: list[SegmentPayload] = []
-    try:
-        for segments in service.transcribe_stream(audio_path):
-            final_segments = segments
-            transcript_box.markdown(
-                "\n\n".join(f"**[{s.start_time}]** {s.text}" for s in segments)
-            )
-            status_box.info(f"正在实时识别… 已完成 {len(segments)} 个段落")
-    except RuntimeError as exc:
-        st.error(str(exc))
+    if source == "系统内部音频（无需麦克风）":
+        _render_internal_audio_input(app_id, asr_key, llm_key)
         return
 
-    progress.progress(0.9, text="实时转写完成，正在生成会议纪要…")
-    status_box.success(f"实时转写完成，共 {len(final_segments)} 个段落。")
+    _handle_rt_file_input()
 
-    # --- LLM summary ---
-    if not llm_key:
-        st.warning("未配置 IFLYTEK_API_PASSWORD，跳过大模型纪要生成。转写全文已保存。")
-        transcript_text = "\n".join(s.text for s in final_segments)
-        with SessionLocal() as db:
-            meeting = Meeting(
-                title=title.strip() or "实时流式会议",
-                audio_path=audio_path,
-                processing_status="已完成",
-                summary="未生成摘要（未配置星火大模型）。",
-                transcript=transcript_text,
-            )
-            db.add(meeting)
-            db.flush()
-            for i, s in enumerate(final_segments, 1):
-                db.add(TranscriptSegment(
-                    meeting_id=meeting.id, sequence=i,
-                    start_time=s.start_time, end_time=s.end_time,
-                    text=s.text, segment_summary="会议转写片段。", displayed=True,
-                ))
-            db.commit()
-            st.session_state.meeting_id = meeting.id
-        progress.progress(1.0, text="处理完成。")
-        st.success("转写结果已保存，可前往「会议详情」查看。")
+    if not st.session_state.get("rt_audio_path"):
+        st.info("请选择音频文件，然后点击下方按钮开始处理。")
         return
 
-    try:
-        llm = XunfeiIntelligenceService(llm_key)
-        summary, decisions = llm.analyze(final_segments)
-    except RuntimeError as exc:
-        st.error(str(exc))
+    # 上传音频文件：保留手动确认按钮。
+    if st.button("开始实时流式处理", type="primary", key="rt_start"):
+        _start_realtime_processing(app_id, asr_key, llm_key)
+        _live_watch_realtime(st.session_state.rt_meeting_id, llm_key, webrtc_mode=False)
         return
 
-    transcript_text = "\n".join(f"[{s.start_time}-{s.end_time}] {s.text}" for s in final_segments)
-    with SessionLocal() as db:
-        meeting = Meeting(
-            title=title.strip() or "实时流式会议",
-            audio_path=audio_path,
-            processing_status="已完成",
-            summary=summary,
-            transcript=transcript_text,
-        )
-        db.add(meeting)
-        db.flush()
-        for i, s in enumerate(final_segments, 1):
-            db.add(TranscriptSegment(
-                meeting_id=meeting.id, sequence=i,
-                start_time=s.start_time, end_time=s.end_time,
-                text=s.text, segment_summary=s.summary, displayed=True,
-            ))
-        for d in decisions:
-            decision = Decision(meeting_id=meeting.id, content=d.content, source_text=d.source_text, confirmed=False)
-            db.add(decision)
-            db.flush()
-            db.add(DecisionLog(decision_id=decision.id, operation="AI 辅助抽取", detail="实时转写完成后由系统抽取决策，等待人工确认。"))
-            action = ActionItem(
-                decision_id=decision.id, content=d.task, owner=d.owner,
-                deadline=d.deadline, status="待确认",
-            )
-            db.add(action)
-            db.flush()
-            db.add(ActionLog(action_id=action.id, operation="AI 辅助抽取", detail="实时转写完成后由系统生成任务，等待人工确认。"))
-        db.commit()
-        st.session_state.meeting_id = meeting.id
 
-    progress.progress(1.0, text="处理完成：实时转写 + 纪要生成。")
-    st.subheader("会议摘要")
-    if summary and summary.strip():
-        st.info(summary)
-    else:
-        st.warning("大模型未返回摘要，可能是转写内容过短。下方显示原始转写内容：")
-        st.text(transcript_text)
+# --- 角色与登录（面向企业高管：高管看概览，秘书可维护）---
+DEMO_USERS = {
+    "exec": {"password": "exec123", "role": "高管", "name": "高管用户"},
+    "sec": {"password": "sec123", "role": "秘书", "name": "秘书用户"},
+}
 
-    if decisions:
-        st.subheader("决策与待办")
-        for d in decisions:
-            st.markdown(f"- **{d.content}**（{d.owner}）")
-    else:
-        st.caption("未识别到明确决策或待办事项。")
-    st.success("处理完成，可前往「会议详情」维护任务或下载 Word 纪要。")
+
+def current_user() -> dict | None:
+    """返回当前登录用户字典 {"username","password","role","name"} 或 None。"""
+    return st.session_state.get("auth_user")
+
+
+def current_role() -> str:
+    user = current_user()
+    return user["role"] if user else ""
+
+
+def can_edit() -> bool:
+    """秘书拥有编辑/维护权限；高管为只读查看。"""
+    return current_role() == "秘书"
+
+
+def require_login() -> dict:
+    """未登录则展示登录页并停止；已登录返回用户字典。
+
+    演示账号：高管 exec/exec123，秘书 sec/sec123。
+    """
+    user = current_user()
+    if user:
+        return user
+    st.title("会议纪要管家 · 登录")
+    st.caption("面向企业高管的会议纪要、实时流数据与决策追踪系统")
+    with st.form("login_form"):
+        username = st.text_input("用户名")
+        password = st.text_input("密码", type="password")
+        submitted = st.form_submit_button("登录", type="primary")
+    if submitted:
+        info = DEMO_USERS.get((username or "").strip())
+        if info and info["password"] == password:
+            st.session_state.auth_user = {"username": (username or "").strip(), **info}
+            st.rerun()
+        else:
+            st.error("用户名或密码错误。演示账号：exec/exec123（高管），sec/sec123（秘书）。")
+    st.info("演示账号：\n- 高管 exec / exec123：查看管理层概览与决策追踪\n- 秘书 sec / sec123：可编辑、维护任务与决策")
+    st.stop()
+    return {}
 
 
 def main() -> None:
     init_db()
     st.set_page_config(page_title="会议纪要管家", page_icon="🗂️", layout="wide")
+    user = require_login()
     st.title("会议纪要管家")
     st.caption("面向企业高管的会议纪要、实时流数据与决策追踪系统")
-    page = st.sidebar.radio("功能导航", ["实时流式处理", "会议管理", "会议处理", "会议详情", "决策追踪看板"])
+
+    st.sidebar.markdown(f"👤 **{user.get('name', '')}**（{user.get('role', '')}）")
+    if st.sidebar.button("退出登录"):
+        del st.session_state.auth_user
+        st.rerun()
+
+    PAGES = ["实时流式处理", "会议管理", "会议处理", "会议详情", "决策追踪看板"]
+    jump = st.session_state.pop("rt_jump_page", None)
+    index = PAGES.index(jump) if jump in PAGES else 0
+    page = st.sidebar.radio("功能导航", PAGES, index=index)
     if page == "实时流式处理":
         render_realtime_page()
     elif page == "会议管理":
