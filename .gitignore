@@ -1,0 +1,32 @@
+# 密钥与本地配置
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 数据与上传文件
+data/
+
+# 第三方二进制工具（项目实际用 miniaudio，ffmpeg 未被使用）
+bin/
+
+# 媒体与测试素材（避免大文件入库）
+*.mp3
+*.wav
+*.m4a
+
+# 调试与本地残留
+debug_audio.py
+ffmpeg_*.txt
+
+# 内部工具目录（含工作日志，不对外公开）
+.workbuddy/
+.agents/
+
+# IDE / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
