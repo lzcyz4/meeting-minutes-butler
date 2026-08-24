@@ -1,71 +1,16 @@
 # 会议纪要管家
 
-面向企业高管会议场景的实时流数据与决策追踪系统：通过 WebSocket 实时流式语音转写 + 星火大模型自动生成会议纪要，并将决策转为可确认、可跟踪的任务。
+面向企业高管会议场景的**实时流数据与决策追踪系统**：通过 WebSocket 实时流式语音转写 + 星火大模型自动生成会议纪要，并将决策转为可确认、可跟踪的任务。
 
-## 启动
+> 毕业设计题目：面向企业高管的会议纪要管家实时流数据与决策追踪系统
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-streamlit run app.py
-```
+## 功能特性
 
-首次运行会自动创建 `data/meeting_butler.db`，并写入一场示例会议。
-
-## 核心功能
-
-### 高管决策追踪
-
-每项待办除负责人、截止日期和状态外，还可维护责任部门、决策类型、优先级、风险等级、完成进度、影响金额及下次汇报日期。看板优先汇总已确认决策、未完成高优任务、未关闭高风险事项和关联金额，方便管理层快速聚焦。
-
-系统同时记录 AI 抽取、人工确认/取消确认、人工新增及任务修改等操作历史，形成从会议原文依据到决策、任务和状态流转的可追溯闭环。
-
-### 实时流式处理（主功能）
-
-通过讯飞实时语音转写 WebSocket API（`rtasr.xfyun.cn`），音频以 1280 字节/40ms 的帧率流式推送，转写文字实时返回并显示在屏幕上。支持两种音频来源：
-
-1. **上传音频文件**：选择 MP3/WAV/M4A 文件，系统自动转码为 16kHz PCM 后流式推送。
-2. **麦克风录音**：使用浏览器 `st.audio_input()` 组件直接录制会议音频。
-
-转写完成后自动调用星火大模型生成摘要、决策和待办，结果存入数据库。
-
-### 其他页面
-
-- **会议管理**：创建会议、上传音频、查看历史。
-- **会议处理**：批量转写模式（长语音转写 API），适合离线处理长音频。
-- **会议详情**：确认决策、维护待办、更新状态、下载 Word 纪要。
-- **决策追踪看板**：四列看板展示待确认/进行中/已完成/已逾期任务。
-
-## 接入讯飞开放平台
-
-### 准备凭据
-
-在[讯飞开放平台控制台](https://console.xfyun.cn/)完成以下步骤：
-
-1. 创建应用，获取 **APPID**。
-2. 在应用中添加「**实时语音转写**」服务（用于实时流式处理）和「语音转写」服务（用于批量处理），获取 **ASR 密钥**。
-3. 在应用中添加「星火大模型」服务，获取 **APIPassword**。
-
-### 配置环境变量
-
-```powershell
-pip install -r requirements.txt
-$env:IFLYTEK_APP_ID="你的APPID"
-$env:IFLYTEK_ASR_SECRET_KEY="你的ASR密钥"
-$env:IFLYTEK_API_PASSWORD="你的星火APIPassword"
-streamlit run app.py
-```
-
-| 环境变量 | 说明 |
-|---------|------|
-| `IFLYTEK_APP_ID` | 讯飞应用 ID |
-| `IFLYTEK_ASR_SECRET_KEY` | 语音转写/实时语音转写服务密钥 |
-| `IFLYTEK_API_PASSWORD` | 星火大模型 HTTP 调用密钥 |
-| `LLM_PROVIDER` | 星火模型版本（可选，默认 `4.0Ultra`） |
-| `ASR_LANGUAGE` | 转写语言（可选，默认 `zh`） |
-
-> **实时流式处理**要求控制台开通「实时语音转写」服务。未开通时会报鉴权错误。
+- **实时流式语音转写**（核心）：基于讯飞实时语音转写 WebSocket API，音频以 1280 字节 / 40ms 帧率流式推送，转写文字随音频实时返回。
+- **星火纪要生成**：转写完成后自动调用大模型生成摘要、决策与待办，存入数据库。
+- **高管决策追踪看板**：每项待办维护责任部门、决策类型、优先级、风险等级、进度、影响金额与下次汇报日期；看板汇总已确认决策、高优任务、高风险事项与关联金额。
+- **可追溯审计**：记录 AI 抽取、人工确认/取消、人工新增、任务修改等全量操作历史。
+- **Word 纪要导出**：一键下载结构化会议纪要与决策清单。
 
 ## 技术架构
 
@@ -79,12 +24,104 @@ streamlit run app.py
 | 数据库 | SQLAlchemy 2.0 + SQLite |
 | 文档导出 | python-docx |
 | WebSocket 客户端 | websocket-client |
+| 配置管理 | python-dotenv（自动加载 `.env`） |
+
+## 环境要求
+
+- **Python 3.10+**（项目使用 `tomllib` 等 3.10+ 特性；建议 3.11）
+- 操作系统：Windows / macOS / Linux 均可
+- 麦克风（仅在使用"麦克风录音"功能时需要）
+- 无需本地 ffmpeg：音频转码由 `miniaudio + numpy` 纯 Python 实现
+
+## 快速开始
+
+### 1. 克隆并创建虚拟环境
+
+```powershell
+git clone <你的仓库地址>
+cd codex-list
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1        # Windows
+# source .venv/bin/activate        # macOS / Linux
+pip install -r requirements.txt
+```
+
+### 2. 配置讯飞凭据
+
+任选其一：
+
+**方式 A：`.env` 文件（推荐）**
+
+复制模板并填入你的密钥：
+
+```powershell
+copy .env.example .env
+# 然后编辑 .env，填入真实值
+```
+
+`.env` 内容示例：
+
+```ini
+IFLYTEK_APP_ID=你的APPID
+IFLYTEK_ASR_SECRET_KEY=你的ASR密钥
+IFLYTEK_API_PASSWORD=你的星火APIPassword
+```
+
+> 程序启动时自动加载项目根目录的 `.env`，无需每次设置系统变量。`.env` 已被 `.gitignore` 忽略，不会提交到仓库。
+
+**方式 B：系统环境变量（PowerShell 临时）**
+
+```powershell
+$env:IFLYTEK_APP_ID="你的APPID"
+$env:IFLYTEK_ASR_SECRET_KEY="你的ASR密钥"
+$env:IFLYTEK_API_PASSWORD="你的星火APIPassword"
+```
+
+### 3. 启动
+
+```powershell
+streamlit run app.py
+```
+
+首屏会自动创建 `data/meeting_butler.db` 并写入一场示例会议（演示模式，无需联网即可浏览界面）。
+
+## 接入讯飞开放平台
+
+### 准备凭据
+
+在[讯飞开放平台控制台](https://console.xfyun.cn/)完成以下步骤：
+
+1. 创建应用，获取 **APPID**。
+2. 在应用中添加「**实时语音转写**」服务（用于实时流式处理）和「语音转写」服务（用于批量处理），获取 **ASR 密钥**。
+3. 在应用中添加「星火大模型」服务，获取 **APIPassword**。
+
+### 环境变量说明
+
+| 环境变量 | 说明 |
+|---------|------|
+| `IFLYTEK_APP_ID` | 讯飞应用 ID |
+| `IFLYTEK_ASR_SECRET_KEY` | 语音转写 / 实时语音转写服务密钥 |
+| `IFLYTEK_API_PASSWORD` | 星火大模型 HTTP 调用密钥 |
+| `LLM_PROVIDER` | 星火模型版本（可选，默认 `4.0Ultra`） |
+| `ASR_LANGUAGE` | 转写语言（可选，默认 `zh`） |
+
+> **实时流式处理**要求控制台开通「实时语音转写」服务，否则会报鉴权/服务未开通错误。
+
+## 使用说明
+
+| 页面 | 作用 |
+|------|------|
+| 会议管理 | 创建会议、上传音频、查看历史（支持删除会议） |
+| 实时流式处理 | 主功能：上传音频或麦克风录音，实时显示转写文字并生成纪要 |
+| 会议处理 | 批量转写模式（长语音转写 API），适合离线处理长音频 |
+| 会议详情 | 确认决策、维护待办、更新状态、下载 Word 纪要 |
+| 决策追踪看板 | 四列看板展示待确认 / 进行中 / 已完成 / 已逾期任务（支持删除任务） |
 
 ## 实时流式处理流程
 
 ```
-音频文件/麦克风
-    ↓ 转码为 16kHz/16bit/单声道 PCM
+音频文件 / 麦克风
+    ↓ 转码为 16kHz / 16bit / 单声道 PCM
     ↓ 每 40ms 发送 1280 字节帧
 WebSocket → wss://rtasr.xfyun.cn/v1/ws
     ↓ 实时返回 JSON 转写结果（partial + final）
@@ -92,5 +129,31 @@ WebSocket → wss://rtasr.xfyun.cn/v1/ws
     ↓ 全部转写完成
 星火大模型 → 生成摘要 + 决策 + 待办 JSON
     ↓ 存入数据库
-可前往「会议详情」查看/导出
+可前往「会议详情」查看 / 导出
 ```
+
+## 常见问题
+
+| 现象 | 原因与处理 |
+|------|-----------|
+| 实时页面提示"缺少讯飞配置" | 未设置 `IFLYTEK_APP_ID` / `IFLYTEK_ASR_SECRET_KEY`，或 `.env` 未填写。检查 `.env` 或系统变量。 |
+| 报错 `10800 超过最大连接限制` | 同一 APPID 同时只能有 1 个实时连接。等待 1–2 分钟让服务端释放，并确保只开一个浏览器标签。 |
+| 结束时显示 `opcode=8` / 正常关闭 | 这是讯飞处理完音频后的正常关闭帧，**转写实际已成功**，并非错误。 |
+| 转写能识别但摘要为空 | 录音太短或内容偏介绍性。系统会提示"转写内容较短"并展示原文；尽量录制含明确决策/安排的会议对话。 |
+| 转写内容正确但字数偏少 | 检查是否为 MP4 改后缀等非常规格式，建议用标准 MP3/WAV/M4A。 |
+
+## 项目结构
+
+```
+codex-list/
+├── app.py                 # Streamlit 主程序（UI + 讯飞 ASR/LLM 服务 + 数据库）
+├── requirements.txt       # 依赖清单
+├── .env.example           # 环境变量模板（复制为 .env 后填写）
+├── data/                  # 运行时生成的数据库与上传文件（已被 .gitignore 忽略）
+├── bin/                   # 第三方工具（已被忽略）
+└── README.md
+```
+
+## 许可证
+
+本项目采用 [MIT License](./LICENSE)。
