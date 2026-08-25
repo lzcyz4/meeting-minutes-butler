@@ -539,6 +539,51 @@ _WEBRTC_DEBUG_WAV_LOCK = threading.Lock()
 _WEBRTC_DEBUG_PATH: Path | None = None
 
 
+# ---------------------------------------------------------------------------
+# 实时转写内存共享缓冲区：解耦「前端显示」与「数据库落库」，从根本上消除
+# 「点击停止后仍继续出现新内容」的竞态。
+# 后台识别线程每收到一帧识别结果就调用 update()；用户点击停止时立即
+# mark_stopped() 冻结缓冲区，此后即使后台仍有 in-flight 结果也不再更新显示；
+# 前端每秒读取 snapshot() 渲染，天然支持「逐字识别」与「识别中…」提示。
+# （同进程单例即可：讯飞 RTASR 同一 APPID 同时只能保持一个连接。）
+# ---------------------------------------------------------------------------
+class _RealtimeLiveBuffer:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.segments: list[dict] = []
+        self.stop_requested = False
+
+    def reset(self) -> None:
+        with self._lock:
+            self.segments = []
+            self.stop_requested = False
+
+    def update(self, display: list) -> None:
+        with self._lock:
+            if self.stop_requested:
+                return
+            self.segments = [
+                {
+                    "start": s.start_time,
+                    "end": s.end_time,
+                    "text": s.text,
+                    "is_partial": (not s.end_time) or s.text.rstrip().endswith("▍"),
+                }
+                for s in display
+            ]
+
+    def mark_stopped(self) -> None:
+        with self._lock:
+            self.stop_requested = True
+
+    def snapshot(self) -> tuple[list[dict], bool]:
+        with self._lock:
+            return list(self.segments), self.stop_requested
+
+
+_RT_LIVE = _RealtimeLiveBuffer()
+
+
 def _pcm_rms(pcm: bytes) -> float:
     """计算 16-bit 小端 PCM 的 RMS 能量。"""
     import math
@@ -2321,6 +2366,7 @@ def _run_webrtc_realtime_processing(
             except queue.Empty:
                 break
         _WEBRTC_STOP_EVENT.clear()
+        _RT_LIVE.reset()
         with _WEBRTC_AUDIO_STATS_LOCK:
             _WEBRTC_AUDIO_STATS.update({"bytes": 0, "rms_max": 0.0, "frames": 0, "sample_rate": 0, "channels": 0})
         _start_webrtc_debug_wav()
@@ -2330,13 +2376,12 @@ def _run_webrtc_realtime_processing(
         last_analyze_ts = time.time()
 
         for segments in service.transcribe_stream_from_queue(_WEBRTC_AUDIO_QUEUE, stop_event=_WEBRTC_STOP_EVENT):
-            # 用户已点击停止：立即停止落库与后续识别，后续由最终定稿收尾
+            # 用户已点击停止：立即停止，后续由最终定稿收尾（不再更新内存缓冲区）
             if _WEBRTC_STOP_EVENT.is_set():
                 break
 
-            # 再次检查，避免在 stop_event 刚置位时仍把该帧写入数据库
-            if _WEBRTC_STOP_EVENT.is_set():
-                break
+            # 实时更新内存缓冲区，供前端逐字显示（在落库前更新，保证显示与识别同步）
+            _RT_LIVE.update(segments)
 
             with SessionLocal() as db:
                 m = db.get(Meeting, meeting_id)
@@ -2354,7 +2399,10 @@ def _run_webrtc_realtime_processing(
 
             time.sleep(0.001)
 
-        # 最终定稿：以数据库里已保存的 final 段落为准，避免使用停止后可能残留的 partial
+        # 用户停止则冻结缓冲区（前端不再出现新内容）；自然结束则保持
+        if _WEBRTC_STOP_EVENT.is_set():
+            _RT_LIVE.mark_stopped()
+        # 最终定稿：以数据库里已保存的 final 段落为准
         _finalize_realtime_meeting(meeting_id, llm_key, source="webrtc")
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}"
@@ -2473,9 +2521,13 @@ def _live_watch_realtime(
     系统内部音频模式下显示停止按钮。
     切换到其他页面会中断本页刷新（但后台处理继续），在目标页面同样会实时刷新。
     """
-    stopped = (webrtc_mode and st.session_state.get("rt_webrtc_stopped")) or (
+    # 内存实时缓冲区快照：前端显示的数据源，与数据库解耦，从根本上避免
+    # 「点击停止后仍继续出现新内容」的竞态（停止时缓冲区已被冻结）。
+    live_segments, live_stopped = _RT_LIVE.snapshot()
+    session_stopped = (webrtc_mode and st.session_state.get("rt_webrtc_stopped")) or (
         internal_mode and st.session_state.get("rt_internal_stopped")
     )
+    stopped = session_stopped or live_stopped
 
     # 未停止时渲染采集控件 / 停止按钮；停止后不再渲染麦克风组件，避免继续采集
     if not stopped:
@@ -2484,6 +2536,7 @@ def _live_watch_realtime(
             # 显式「停止麦克风录音」按钮：点击即立即停止识别，不依赖 webrtc_streamer 内部状态
             if st.button("⏹ 停止麦克风录音", key="rt_webrtc_stop_btn", type="primary"):
                 _WEBRTC_STOP_EVENT.set()
+                _RT_LIVE.mark_stopped()  # 立即冻结显示，停止后绝不再出现新文字
                 # 丢弃队列中尚未识别的音频，避免用户点击停止后仍继续识别已采集的声音
                 while not _WEBRTC_AUDIO_QUEUE.empty():
                     try:
@@ -2496,6 +2549,7 @@ def _live_watch_realtime(
             # 兜底：检测到 webrtc_streamer 自带的 STOP 导致不 playing 时也停止
             if ctx is not None and not ctx.state.playing and st.session_state.get("rt_started"):
                 _WEBRTC_STOP_EVENT.set()
+                _RT_LIVE.mark_stopped()
                 while not _WEBRTC_AUDIO_QUEUE.empty():
                     try:
                         _WEBRTC_AUDIO_QUEUE.get_nowait()
@@ -2507,6 +2561,7 @@ def _live_watch_realtime(
             st.info("🔴 正在采集系统内部音频…识别结果会逐句出现在下方。")
             if st.button("停止内部录音", key="rt_internal_stop_live"):
                 _INTERNAL_AUDIO_STOP_EVENT.set()
+                _RT_LIVE.mark_stopped()
                 # 丢弃队列中尚未识别的音频
                 while not _INTERNAL_AUDIO_QUEUE.empty():
                     try:
@@ -2522,19 +2577,15 @@ def _live_watch_realtime(
         if m is None:
             st.error("未找到对应的实时会议记录。")
             return
-        # 用户已点击停止后，不再显示「识别中…」的 partial 行，避免停止后仍看到新增内容
-        segment_query = select(TranscriptSegment).where(TranscriptSegment.meeting_id == meeting_id)
-        if stopped:
-            segment_query = segment_query.where(TranscriptSegment.is_partial == False)
-        segments = db.scalars(segment_query.order_by(TranscriptSegment.sequence)).all()
+        status = m.processing_status
+        error = m.error_message
+        # 决策/任务来自数据库（后台抽取，不要求逐字刷新）
         decisions = db.scalars(select(Decision).where(Decision.meeting_id == meeting_id)).all()
         actions = db.scalars(
             select(ActionItem)
             .join(Decision, Decision.id == ActionItem.decision_id)
             .where(Decision.meeting_id == meeting_id)
         ).all()
-        status = m.processing_status
-        error = m.error_message
 
     st.markdown("---")
     if error:
@@ -2579,18 +2630,35 @@ def _live_watch_realtime(
     else:
         st.success(f"✅ 会议「{m.title}」处理完成")
 
-    # 转写内容：用 st.text 纯文本展示，避免复杂 Markdown 导致 React DOM 不匹配
+    # 转写内容：优先读内存实时缓冲区（逐字/识别中），停止后缓冲区已冻结故不再新增；
+    # 缓冲区为空时回退到数据库（早期或文件模式）。
     st.subheader("实时转写内容")
-    if not segments:
+    display_segments = live_segments
+    if not display_segments:
+        with SessionLocal() as db:
+            rows = db.scalars(
+                select(TranscriptSegment)
+                .where(TranscriptSegment.meeting_id == meeting_id)
+                .order_by(TranscriptSegment.sequence)
+            ).all()
+            display_segments = [
+                {"start": r.start_time, "end": r.end_time, "text": r.text, "is_partial": bool(r.is_partial)}
+                for r in rows
+            ]
+    # 停止后只展示已定稿片段，避免残留「识别中…」的 partial 继续显示
+    if stopped:
+        display_segments = [s for s in display_segments if not s["is_partial"]]
+
+    if not display_segments:
         st.caption("正在等待首个识别结果…" if not stopped else "未产生转写内容。")
     else:
         lines = []
-        for seg in segments:
-            if seg.is_partial:
-                lines.append(f"[{seg.start_time}] {seg.text}  (识别中…)")
+        for seg in display_segments:
+            if seg["is_partial"]:
+                lines.append(f"[{seg['start']}] {seg['text']}  (识别中…)")
             else:
-                end = seg.end_time or ""
-                lines.append(f"[{seg.start_time}-{end}] {seg.text}")
+                end = seg["end"] or ""
+                lines.append(f"[{seg['start']}-{end}] {seg['text']}")
         st.text("\n".join(lines))
 
     # 决策/任务：用简单列表展示
@@ -2678,6 +2746,7 @@ def _start_realtime_processing(app_id: str, asr_key: str, llm_key: str) -> None:
     st.session_state.rt_webrtc_stopped = False
     st.session_state.rt_internal_stopped = False
     st.session_state.rt_stopped_at = None
+    _RT_LIVE.reset()  # 清空实时缓冲区，避免沿用上一次任务的内容
 
     thread = threading.Thread(
         target=_run_realtime_processing,
@@ -2747,6 +2816,7 @@ def _run_internal_realtime_processing(
             except queue.Empty:
                 break
         _INTERNAL_AUDIO_STOP_EVENT.clear()
+        _RT_LIVE.reset()
         with _INTERNAL_AUDIO_STATS_LOCK:
             _INTERNAL_AUDIO_STATS.update({"bytes": 0, "rms_max": 0.0, "frames": 0})
 
@@ -2765,13 +2835,12 @@ def _run_internal_realtime_processing(
             last_analyze_ts = time.time()
 
             for segments in service.transcribe_stream_from_queue(_INTERNAL_AUDIO_QUEUE, stop_event=_INTERNAL_AUDIO_STOP_EVENT):
-                # 用户已点击停止：立即停止落库与后续识别，后续由最终定稿收尾
+                # 用户已点击停止：立即停止，后续由最终定稿收尾（不再更新内存缓冲区）
                 if _INTERNAL_AUDIO_STOP_EVENT.is_set():
                     break
 
-                # 再次检查，避免在 stop_event 刚置位时仍把该帧写入数据库
-                if _INTERNAL_AUDIO_STOP_EVENT.is_set():
-                    break
+                # 实时更新内存缓冲区，供前端逐字显示
+                _RT_LIVE.update(segments)
 
                 with SessionLocal() as db:
                     m = db.get(Meeting, meeting_id)
@@ -2789,6 +2858,9 @@ def _run_internal_realtime_processing(
 
                 time.sleep(0.001)
 
+        # 用户停止则冻结缓冲区；自然结束则保持
+        if _INTERNAL_AUDIO_STOP_EVENT.is_set():
+            _RT_LIVE.mark_stopped()
         # 最终定稿：以数据库里已保存的 final 段落为准
         _finalize_realtime_meeting(meeting_id, llm_key, source="internal")
     except Exception as exc:
