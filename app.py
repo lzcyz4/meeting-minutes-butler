@@ -1027,6 +1027,9 @@ class XunfeiRealtimeSpeechService:
                         if not handshake.is_set():
                             result_queue.put(("error", "WebSocket 握手超时，请检查网络或凭据。"))
                             return
+                        # 握手完成后若用户已点击停止，直接退出，不发送任何音频
+                        if stop_event is not None and stop_event.is_set():
+                            return
                         buffer = b""
                         empty_loops = 0
                         stopped = False
