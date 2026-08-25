@@ -616,10 +616,13 @@ class WebRTCAudioProcessor(AudioProcessorBase):
         """每收到一帧音频就进行重采样并入队。
 
         使用 av.AudioResampler 将浏览器麦克风常见格式（通常为 48kHz 立体声）
-        统一转码为 16kHz/16bit/单声道 PCM。所有重采样输出帧都会入队，避免
+        统一转码为 16kHz/16bit/单声道 PCM 数据。所有重采样输出帧都会入队，避免
         PyAV 内部缓存导致音频延迟或丢失。
         """
         try:
+            # 已点击停止：立即停止采集与入队，确保点击停止后绝不再继续识别
+            if _WEBRTC_STOP_EVENT.is_set():
+                return frame
             if av is None:
                 return frame
             # 第一次收到音频帧时，若调试录音尚未开启则自动开启
@@ -1019,43 +1022,59 @@ class XunfeiRealtimeSpeechService:
 
             def on_open(_ws) -> None:
                 def _send() -> None:
-                    handshake.wait(timeout=10)
-                    if not handshake.is_set():
-                        result_queue.put(("error", "WebSocket 握手超时，请检查网络或凭据。"))
-                        return
-                    buffer = b""
-                    empty_loops = 0
-                    while True:
-                        # 外部点击停止时立即中断，避免空音频/长静音场景卡住
-                        if stop_event is not None and stop_event.is_set():
-                            break
-                        try:
-                            chunk = audio_queue.get(timeout=0.3)
-                        except queue.Empty:
-                            empty_loops += 1
-                            # 连续 2 秒没音频且缓冲区为空，认为用户已停止说话
-                            if empty_loops > 6 and not buffer:
-                                break
-                            continue
-                        if chunk is None:
-                            break
-                        empty_loops = 0
-                        buffer += chunk
-                        while len(buffer) >= self.FRAME_SIZE:
-                            _ws.send(buffer[: self.FRAME_SIZE], opcode=websocket.ABNF.OPCODE_BINARY)
-                            buffer = buffer[self.FRAME_SIZE :]
-                            time.sleep(self.FRAME_INTERVAL)
-                    if buffer:
-                        if len(buffer) < self.FRAME_SIZE:
-                            buffer += b"\x00" * (self.FRAME_SIZE - len(buffer))
-                        _ws.send(buffer[: self.FRAME_SIZE], opcode=websocket.ABNF.OPCODE_BINARY)
-                    _ws.send(json.dumps({"end": True}))
-                    # 主动关闭 WebSocket，立即触发 on_close，避免空音频/长静音时无限等待服务端
-                    time.sleep(0.2)
                     try:
-                        _ws.close()
-                    except Exception:
-                        pass
+                        handshake.wait(timeout=10)
+                        if not handshake.is_set():
+                            result_queue.put(("error", "WebSocket 握手超时，请检查网络或凭据。"))
+                            return
+                        buffer = b""
+                        empty_loops = 0
+                        while True:
+                            # 外部点击停止时立即中断：不再发送剩余音频，直接结束
+                            if stop_event is not None and stop_event.is_set():
+                                break
+                            try:
+                                chunk = audio_queue.get(timeout=0.3)
+                            except queue.Empty:
+                                empty_loops += 1
+                                # 连续 2 秒没音频且缓冲区为空，认为用户已停止说话
+                                if empty_loops > 6 and not buffer:
+                                    break
+                                continue
+                            if chunk is None:
+                                break
+                            # 停止信号优先：拿到音频帧后若已停止，立即丢弃并结束
+                            if stop_event is not None and stop_event.is_set():
+                                break
+                            empty_loops = 0
+                            buffer += chunk
+                            while len(buffer) >= self.FRAME_SIZE:
+                                try:
+                                    _ws.send(buffer[: self.FRAME_SIZE], opcode=websocket.ABNF.OPCODE_BINARY)
+                                except Exception:
+                                    break
+                                buffer = buffer[self.FRAME_SIZE :]
+                                time.sleep(self.FRAME_INTERVAL)
+                        # 无论正常结束还是被停止，都发送 end 帧并关闭连接，释放 RTASR 连接锁
+                        try:
+                            if buffer:
+                                if len(buffer) < self.FRAME_SIZE:
+                                    buffer += b"\x00" * (self.FRAME_SIZE - len(buffer))
+                                try:
+                                    _ws.send(buffer[: self.FRAME_SIZE], opcode=websocket.ABNF.OPCODE_BINARY)
+                                except Exception:
+                                    pass
+                            _ws.send(json.dumps({"end": True}))
+                        except Exception:
+                            pass
+                        time.sleep(0.1)
+                        try:
+                            _ws.close()
+                        except Exception:
+                            pass
+                    except Exception as exc:
+                        # 发送线程异常不应影响主流程；主流程会依据 stop_event / done 退出
+                        print(f"[RTASR _send] error: {exc}")
 
                 threading.Thread(target=_send, daemon=True).start()
 
@@ -1072,11 +1091,17 @@ class XunfeiRealtimeSpeechService:
             last_partial_text = ""
             last_partial_bg = 0
 
+            overall_deadline = time.time() + 120  # 硬性上限，防止连接异常导致永久挂起
             while True:
+                # 用户点击停止：立即停止识别，不再等待服务端关闭帧
+                if stop_event is not None and stop_event.is_set():
+                    break
                 try:
-                    msg_type, payload = result_queue.get(timeout=120)
+                    msg_type, payload = result_queue.get(timeout=0.5)
                 except queue.Empty:
-                    raise RuntimeError("实时转写超时（2 分钟无数据返回），请检查网络连接或音频内容。")
+                    if time.time() > overall_deadline:
+                        raise RuntimeError("实时转写超时（2 分钟无数据返回），请检查网络连接或音频内容。")
+                    continue
 
                 if msg_type == "error":
                     raise RuntimeError(f"讯飞实时转写失败：{payload}")
@@ -2180,6 +2205,10 @@ def _run_webrtc_realtime_processing(
         last_analyze_ts = time.time()
 
         for segments in service.transcribe_stream_from_queue(_WEBRTC_AUDIO_QUEUE, stop_event=_WEBRTC_STOP_EVENT):
+            # 用户已点击停止：立即终止识别与落库，使用当前已收集结果定稿
+            if _WEBRTC_STOP_EVENT.is_set():
+                final_segments = segments
+                break
             final_segments = segments
 
             with SessionLocal() as db:
@@ -2382,7 +2411,7 @@ def _live_watch_realtime(
                 _WEBRTC_STOP_EVENT.set()
                 st.session_state.rt_webrtc_stopped = True
         else:
-            st.info("麦克风已停止，正在等待识别收尾…")
+            st.info("🛑 麦克风已停止，识别流程正在收尾并生成最终纪要…（不再采集/识别新声音）")
 
     # 系统内部音频模式：提供显式「停止录音」按钮，发送结束信号
     if internal_mode:
@@ -2397,7 +2426,7 @@ def _live_watch_realtime(
                 st.session_state.rt_internal_stopped = True
                 st.rerun()
         else:
-            st.info("系统内部音频已停止，正在等待识别收尾…")
+            st.info("🛑 系统内部音频已停止，识别流程正在收尾并生成最终纪要…（不再采集/识别新声音）")
 
     with SessionLocal() as db:
         m = db.get(Meeting, meeting_id)
@@ -2428,7 +2457,7 @@ def _live_watch_realtime(
             stats_lock = _INTERNAL_AUDIO_STATS_LOCK
             label = "系统内部音频"
         elif webrtc_mode:
-            hint = "点击上方「STOP」结束录音"
+            hint = "点击上方「⏹ 停止麦克风录音」结束"
             stats = _WEBRTC_AUDIO_STATS
             stats_lock = _WEBRTC_AUDIO_STATS_LOCK
             label = "麦克风"
@@ -2635,6 +2664,10 @@ def _run_internal_realtime_processing(
             last_analyze_ts = time.time()
 
             for segments in service.transcribe_stream_from_queue(_INTERNAL_AUDIO_QUEUE, stop_event=_INTERNAL_AUDIO_STOP_EVENT):
+                # 用户已点击停止：立即终止识别与落库，使用当前已收集结果定稿
+                if _INTERNAL_AUDIO_STOP_EVENT.is_set():
+                    final_segments = segments
+                    break
                 final_segments = segments
 
                 with SessionLocal() as db:
