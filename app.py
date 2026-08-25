@@ -40,7 +40,7 @@ from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches, Pt
 from dotenv import load_dotenv
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, select
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, delete, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 
@@ -1029,9 +1029,11 @@ class XunfeiRealtimeSpeechService:
                             return
                         buffer = b""
                         empty_loops = 0
+                        stopped = False
                         while True:
                             # 外部点击停止时立即中断：不再发送剩余音频，直接结束
                             if stop_event is not None and stop_event.is_set():
+                                stopped = True
                                 break
                             try:
                                 chunk = audio_queue.get(timeout=0.3)
@@ -1045,6 +1047,7 @@ class XunfeiRealtimeSpeechService:
                                 break
                             # 停止信号优先：拿到音频帧后若已停止，立即丢弃并结束
                             if stop_event is not None and stop_event.is_set():
+                                stopped = True
                                 break
                             empty_loops = 0
                             buffer += chunk
@@ -1055,19 +1058,20 @@ class XunfeiRealtimeSpeechService:
                                     break
                                 buffer = buffer[self.FRAME_SIZE :]
                                 time.sleep(self.FRAME_INTERVAL)
-                        # 无论正常结束还是被停止，都发送 end 帧并关闭连接，释放 RTASR 连接锁
-                        try:
-                            if buffer:
-                                if len(buffer) < self.FRAME_SIZE:
-                                    buffer += b"\x00" * (self.FRAME_SIZE - len(buffer))
-                                try:
-                                    _ws.send(buffer[: self.FRAME_SIZE], opcode=websocket.ABNF.OPCODE_BINARY)
-                                except Exception:
-                                    pass
-                            _ws.send(json.dumps({"end": True}))
-                        except Exception:
-                            pass
-                        time.sleep(0.1)
+                        # 正常结束才发送 end 帧；被停止时直接关闭连接，避免服务端继续返回结果
+                        if not stopped:
+                            try:
+                                if buffer:
+                                    if len(buffer) < self.FRAME_SIZE:
+                                        buffer += b"\x00" * (self.FRAME_SIZE - len(buffer))
+                                    try:
+                                        _ws.send(buffer[: self.FRAME_SIZE], opcode=websocket.ABNF.OPCODE_BINARY)
+                                    except Exception:
+                                        pass
+                                _ws.send(json.dumps({"end": True}))
+                            except Exception:
+                                pass
+                            time.sleep(0.1)
                         try:
                             _ws.close()
                         except Exception:
@@ -1093,8 +1097,13 @@ class XunfeiRealtimeSpeechService:
 
             overall_deadline = time.time() + 120  # 硬性上限，防止连接异常导致永久挂起
             while True:
-                # 用户点击停止：立即停止识别，不再等待服务端关闭帧
+                # 用户点击停止：立即停止识别，不再等待服务端关闭帧；丢弃已排队结果
                 if stop_event is not None and stop_event.is_set():
+                    while True:
+                        try:
+                            result_queue.get_nowait()
+                        except queue.Empty:
+                            break
                     break
                 try:
                     msg_type, payload = result_queue.get(timeout=0.5)
@@ -1136,6 +1145,16 @@ class XunfeiRealtimeSpeechService:
                         format_timestamp_ms(cur_bg), "",
                         cur_text + " ▍", "正在识别…",
                     ))
+
+                # 如果外部已停止，不再产生新的显示状态，避免停止后继续输出文字
+                if stop_event is not None and stop_event.is_set():
+                    while True:
+                        try:
+                            result_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                    break
+
                 yield display
 
             final_text = cur_text if _has_meaningful_text(cur_text) else last_partial_text
@@ -2216,6 +2235,7 @@ def _run_webrtc_realtime_processing(
                 if m is None:
                     break
                 _persist_realtime_segments(db, m, segments)
+                db.commit()
 
             final_count = len([s for s in segments if s.end_time and not s.text.rstrip().endswith("▍")])
             now = time.time()
@@ -2234,6 +2254,14 @@ def _run_webrtc_realtime_processing(
             finalized_all = [s for s in final_segments if s.end_time and not s.text.rstrip().endswith("▍")]
             if not finalized_all:
                 finalized_all = final_segments
+
+            # 清理可能残留的 partial 占位行，避免停止后仍显示「识别中…」
+            db.execute(
+                delete(TranscriptSegment).where(
+                    TranscriptSegment.meeting_id == meeting_id,
+                    TranscriptSegment.is_partial == True,
+                )
+            )
 
             # 没有识别到任何语音：根据音频输入情况给出友好提示，不再显示 RuntimeError
             if not finalized_all:
@@ -2379,7 +2407,7 @@ def _render_webrtc_controls() -> object | None:
 def _live_watch_realtime(
     meeting_id: int, llm_key: str, *, webrtc_mode: bool = False, internal_mode: bool = False
 ) -> None:
-    """在「实时流式处理」页上进行「边识别边看」的实时刷新。
+    """在「实时流式处理」页上进行「边识别边看」的实时刷新（已修复停止逻辑）。
 
     后台线程持续把转写/决策写入数据库；本函数每 ~1.5 秒通过 streamlit-autorefresh
     触发一次页面重绘，因此无需等待整段语音结束即可看到部分转写与已抽取的决策。
@@ -2389,9 +2417,13 @@ def _live_watch_realtime(
     系统内部音频模式下显示停止按钮。
     切换到其他页面会中断本页刷新（但后台处理继续），在目标页面同样会实时刷新。
     """
-    # WebRTC 模式：持续渲染麦克风控件，才能保持音频采集；提供显式「停止」按钮最可靠
-    if webrtc_mode:
-        if not st.session_state.get("rt_webrtc_stopped"):
+    stopped = (webrtc_mode and st.session_state.get("rt_webrtc_stopped")) or (
+        internal_mode and st.session_state.get("rt_internal_stopped")
+    )
+
+    # 未停止时渲染采集控件 / 停止按钮；停止后不再渲染麦克风组件，避免继续采集
+    if not stopped:
+        if webrtc_mode:
             ctx = _render_webrtc_controls()
             # 显式「停止麦克风录音」按钮：点击即立即停止识别，不依赖 webrtc_streamer 内部状态
             if st.button("⏹ 停止麦克风录音", key="rt_webrtc_stop_btn", type="primary"):
@@ -2410,12 +2442,7 @@ def _live_watch_realtime(
                     pass
                 _WEBRTC_STOP_EVENT.set()
                 st.session_state.rt_webrtc_stopped = True
-        else:
-            st.info("🛑 麦克风已停止，识别流程正在收尾并生成最终纪要…（不再采集/识别新声音）")
-
-    # 系统内部音频模式：提供显式「停止录音」按钮，发送结束信号
-    if internal_mode:
-        if st.session_state.get("rt_started") and not st.session_state.get("rt_internal_stopped"):
+        elif internal_mode:
             st.info("🔴 正在采集系统内部音频…识别结果会逐句出现在下方。")
             if st.button("停止内部录音", key="rt_internal_stop_live"):
                 _INTERNAL_AUDIO_STOP_EVENT.set()
@@ -2425,8 +2452,6 @@ def _live_watch_realtime(
                     pass
                 st.session_state.rt_internal_stopped = True
                 st.rerun()
-        else:
-            st.info("🛑 系统内部音频已停止，识别流程正在收尾并生成最终纪要…（不再采集/识别新声音）")
 
     with SessionLocal() as db:
         m = db.get(Meeting, meeting_id)
@@ -2451,45 +2476,49 @@ def _live_watch_realtime(
     if error:
         st.error(f"实时处理出错：{error}")
     elif status == "进行中":
-        if internal_mode:
-            hint = "点击上方「停止内部录音」结束采集"
-            stats = _INTERNAL_AUDIO_STATS
-            stats_lock = _INTERNAL_AUDIO_STATS_LOCK
-            label = "系统内部音频"
-        elif webrtc_mode:
-            hint = "点击上方「⏹ 停止麦克风录音」结束"
-            stats = _WEBRTC_AUDIO_STATS
-            stats_lock = _WEBRTC_AUDIO_STATS_LOCK
-            label = "麦克风"
+        if stopped:
+            # 用户已点击停止：明确告知不再采集/识别新声音，避免与「正在实时识别」同时出现
+            st.info("🛑 已停止录音，正在生成最终纪要…（不再采集/识别新声音）")
         else:
-            hint = "可切换到其他页面，后台继续识别"
-            stats = None
-            stats_lock = None
-            label = "文件"
-        st.info(f"🔴 正在实时识别「{m.title}」…（{hint}；转写与决策会逐句出现）")
-        # 实时音频诊断：帮助用户判断麦克风/内部音频是否真的收到了声音
-        if stats_lock is not None:
-            with stats_lock:
-                total_bytes = stats["bytes"]
-                frames = stats["frames"]
-                rms_max = stats["rms_max"]
-                sample_rate = stats.get("sample_rate", 0)
-                channels = stats.get("channels", 0)
-            duration = total_bytes / 32000 if total_bytes else 0  # 16kHz mono 16bit = 32000 bytes/s
-            st.caption(
-                f"[{label}诊断] 已接收音频：{total_bytes} 字节（约 {duration:.1f} 秒）｜"
-                f"帧数：{frames}｜原始采样率：{sample_rate} Hz｜原始声道：{channels}｜"
-                f"最大 RMS：{rms_max:.1f}（低于 50 通常表示静音/未授权）"
-            )
-            if _WEBRTC_DEBUG_PATH and webrtc_mode:
-                st.caption(f"调试录音文件：{_WEBRTC_DEBUG_PATH}")
+            if internal_mode:
+                hint = "点击上方「停止内部录音」结束采集"
+                stats = _INTERNAL_AUDIO_STATS
+                stats_lock = _INTERNAL_AUDIO_STATS_LOCK
+                label = "系统内部音频"
+            elif webrtc_mode:
+                hint = "点击上方「⏹ 停止麦克风录音」结束"
+                stats = _WEBRTC_AUDIO_STATS
+                stats_lock = _WEBRTC_AUDIO_STATS_LOCK
+                label = "麦克风"
+            else:
+                hint = "可切换到其他页面，后台继续识别"
+                stats = None
+                stats_lock = None
+                label = "文件"
+            st.info(f"🔴 正在实时识别「{m.title}」…（{hint}；转写与决策会逐句出现）")
+            # 实时音频诊断：帮助用户判断麦克风/内部音频是否真的收到了声音
+            if stats_lock is not None:
+                with stats_lock:
+                    total_bytes = stats["bytes"]
+                    frames = stats["frames"]
+                    rms_max = stats["rms_max"]
+                    sample_rate = stats.get("sample_rate", 0)
+                    channels = stats.get("channels", 0)
+                duration = total_bytes / 32000 if total_bytes else 0  # 16kHz mono 16bit = 32000 bytes/s
+                st.caption(
+                    f"[{label}诊断] 已接收音频：{total_bytes} 字节（约 {duration:.1f} 秒）｜"
+                    f"帧数：{frames}｜原始采样率：{sample_rate} Hz｜原始声道：{channels}｜"
+                    f"最大 RMS：{rms_max:.1f}（低于 50 通常表示静音/未授权）"
+                )
+                if _WEBRTC_DEBUG_PATH and webrtc_mode:
+                    st.caption(f"调试录音文件：{_WEBRTC_DEBUG_PATH}")
     else:
         st.success(f"✅ 会议「{m.title}」处理完成")
 
     # 转写内容：用 st.text 纯文本展示，避免复杂 Markdown 导致 React DOM 不匹配
     st.subheader("实时转写内容")
     if not segments:
-        st.caption("正在等待首个识别结果…")
+        st.caption("正在等待首个识别结果…" if not stopped else "未产生转写内容。")
     else:
         lines = []
         for seg in segments:
@@ -2503,7 +2532,7 @@ def _live_watch_realtime(
     # 决策/任务：用简单列表展示
     st.subheader("已抽取决策/任务")
     if not decisions:
-        st.caption("尚未抽取到决策/任务，继续识别中…")
+        st.caption("尚未抽取到决策/任务，继续识别中…" if not stopped else "未抽取到决策/任务。")
     else:
         for idx, decision in enumerate(decisions, start=1):
             st.write(f"{idx}. {decision.content}")
@@ -2675,6 +2704,7 @@ def _run_internal_realtime_processing(
                     if m is None:
                         break
                     _persist_realtime_segments(db, m, segments)
+                    db.commit()
 
                 final_count = len([s for s in segments if s.end_time and not s.text.rstrip().endswith("▍")])
                 now = time.time()
@@ -2693,6 +2723,14 @@ def _run_internal_realtime_processing(
             finalized_all = [s for s in final_segments if s.end_time and not s.text.rstrip().endswith("▍")]
             if not finalized_all:
                 finalized_all = final_segments
+
+            # 清理可能残留的 partial 占位行，避免停止后仍显示「识别中…」
+            db.execute(
+                delete(TranscriptSegment).where(
+                    TranscriptSegment.meeting_id == meeting_id,
+                    TranscriptSegment.is_partial == True,
+                )
+            )
 
             # 没有识别到任何语音：根据音频输入情况给出友好提示
             if not finalized_all:
