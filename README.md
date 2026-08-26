@@ -16,11 +16,11 @@
 
 | 组件 | 技术 |
 |------|------|
-| 前端 UI | Streamlit（含 `st.audio_input` 浏览器录音） |
+| 桌面 UI | PySide6（Qt 6 Python 绑定） |
 | 实时 ASR | 讯飞实时语音转写 WebSocket API（`rtasr.xfyun.cn/v1/ws`） |
 | 批量 ASR | 讯飞长语音转写 HTTP API（`raasr.xfyun.cn/api`） |
 | 大模型 | 讯飞星火 4.0Ultra（OpenAI 兼容接口） |
-| 音频处理 | mutagen（元数据）+ miniaudio + numpy（PCM 转码） |
+| 音频处理 | `sounddevice`（麦克风/系统音频采集）+ mutagen + miniaudio + numpy |
 | 数据库 | SQLAlchemy 2.0 + SQLite |
 | 文档导出 | python-docx |
 | WebSocket 客户端 | websocket-client |
@@ -28,9 +28,9 @@
 
 ## 环境要求
 
-- **Python 3.10+**（项目使用 `tomllib` 等 3.10+ 特性；建议 3.11）
+- **Python 3.10+**（建议 3.11+；开发验证环境为 3.13）
 - 操作系统：Windows / macOS / Linux 均可
-- 麦克风（仅在使用"麦克风录音"功能时需要）
+- 麦克风（仅在使用「麦克风录音」功能时需要）
 - 无需本地 ffmpeg：音频转码由 `miniaudio + numpy` 纯 Python 实现
 
 ## 快速开始
@@ -80,10 +80,10 @@ $env:IFLYTEK_API_PASSWORD="你的星火APIPassword"
 ### 3. 启动
 
 ```powershell
-streamlit run app.py
+python desktop_app.py
 ```
 
-首屏会自动创建 `data/meeting_butler.db` 并写入一场示例会议（演示模式，无需联网即可浏览界面）。
+启动后会弹出登录对话框，登录后自动创建 `data/meeting_butler.db` 并写入一场示例会议（演示模式，无需联网即可浏览界面）。
 
 ## 接入讯飞开放平台
 
@@ -125,7 +125,7 @@ streamlit run app.py
     ↓ 每 40ms 发送 1280 字节帧
 WebSocket → wss://rtasr.xfyun.cn/v1/ws
     ↓ 实时返回 JSON 转写结果（partial + final）
-    ↓ st.empty() 实时更新屏幕显示
+    ↓ 内存实时缓冲区 `_RT_LIVE` 更新，GUI 定时刷新显示
     ↓ 全部转写完成
 星火大模型 → 生成摘要 + 决策 + 待办 JSON
     ↓ 存入数据库
@@ -137,7 +137,7 @@ WebSocket → wss://rtasr.xfyun.cn/v1/ws
 | 现象 | 原因与处理 |
 |------|-----------|
 | 实时页面提示"缺少讯飞配置" | 未设置 `IFLYTEK_APP_ID` / `IFLYTEK_ASR_SECRET_KEY`，或 `.env` 未填写。检查 `.env` 或系统变量。 |
-| 报错 `10800 超过最大连接限制` | 同一 APPID 同时只能有 1 个实时连接。等待 1–2 分钟让服务端释放，并确保只开一个浏览器标签。 |
+| 报错 `10800 超过最大连接限制` | 同一 APPID 同时只能有 1 个实时连接。等待 1–2 分钟让服务端释放，并确保只开一个应用实例。 |
 | 结束时显示 `opcode=8` / 正常关闭 | 这是讯飞处理完音频后的正常关闭帧，**转写实际已成功**，并非错误。 |
 | 转写能识别但摘要为空 | 录音太短或内容偏介绍性。系统会提示"转写内容较短"并展示原文；尽量录制含明确决策/安排的会议对话。 |
 | 转写内容正确但字数偏少 | 检查是否为 MP4 改后缀等非常规格式，建议用标准 MP3/WAV/M4A。 |
@@ -146,13 +146,17 @@ WebSocket → wss://rtasr.xfyun.cn/v1/ws
 
 ```
 codex-list/
-├── app.py                 # Streamlit 主程序（UI + 讯飞 ASR/LLM 服务 + 数据库）
+├── desktop_app.py         # PySide6 桌面 GUI 主程序（窗口、菜单、页面导航）
+├── meeting_core.py        # 业务核心：DB 模型、讯飞 ASR/LLM 服务、实时处理、导出
+├── app.py                 # 兼容 shim：重导出 meeting_core，保证测试可继续 import
 ├── requirements.txt       # 依赖清单
 ├── .env.example           # 环境变量模板（复制为 .env 后填写）
 ├── data/                  # 运行时生成的数据库与上传文件（已被 .gitignore 忽略）
 ├── bin/                   # 第三方工具（已被忽略）
 └── README.md
 ```
+
+> **关于 `app.py`**：原先是 Streamlit 主入口。迁移到 PySide6 后，所有业务逻辑已抽到 `meeting_core.py`，`app.py` 仅保留为兼容层，让旧测试（`tests/test_core.py`）继续通过 `from app import ...` 调用，**不要再运行 `streamlit run app.py`**。
 
 ## 角色与登录
 
@@ -176,13 +180,7 @@ codex-list/
 
 ## Docker 部署
 
-```bash
-docker build -t meeting-butler .
-docker run -p 8501:8501 --env-file .env meeting-butler
-# 浏览器打开 http://localhost:8501
-```
-
-> `.dockerignore` 已排除 `.env`、`data/`、`.venv/` 等，避免密钥与本地数据进入镜像。
+> 当前版本已迁移为桌面 GUI，不再提供 Web 服务。Dockerfile 如仍使用 `streamlit run app.py` 则为过期配置，需更新为安装 PySide6 并在带显示环境（如 X11 转发）的容器中运行 `python desktop_app.py`。后续会补充新的桌面容器化方案。
 
 ## 评估（论文「实验与评估」章节用）
 
