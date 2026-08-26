@@ -5,6 +5,8 @@
 __pycache__/
 *.pyc
 .venv/
+.venv*/
+_tmp_whl/
 
 # 数据与上传文件
 data/

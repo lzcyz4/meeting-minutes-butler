@@ -1,6 +1,8 @@
-streamlit>=1.36,<2
-streamlit-autorefresh>=1.0,<2
-streamlit-webrtc>=0.77,<1
+# 会议纪要管家 — 桌面版依赖（PySide6 独立窗口应用）
+# 安装：pip install -r requirements.txt
+# 运行：python desktop_app.py
+
+PySide6>=6.5,<7
 SQLAlchemy>=2.0,<3
 python-docx>=1.1,<2
 requests>=2.31,<3
@@ -10,4 +12,3 @@ python-dotenv>=1.0,<2
 miniaudio>=1.20,<2
 numpy>=1.26,<3
 sounddevice>=0.5,<1
-vosk>=0.3.45,<1
