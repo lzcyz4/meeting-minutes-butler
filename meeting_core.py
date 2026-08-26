@@ -1273,6 +1273,23 @@ def create_meeting(title: str, file_path: str) -> tuple[bool, str, int | None]:
         return True, "会议已创建，可开始准实时处理。", meeting.id
 
 
+def delete_meeting(meeting_id: int) -> tuple[bool, str]:
+    """删除会议及其级联数据（转写片段、决策、任务、日志）。如果该会议正在进行实时流式处理，先停止并清理状态。"""
+    try:
+        with SessionLocal() as db:
+            m = db.get(Meeting, meeting_id)
+            if not m:
+                return False, "会议不存在。"
+            # 若删除的是当前实时会议，先清理实时状态，避免后续逻辑引用已删除记录
+            if RT_STATE.get("meeting_id") == meeting_id:
+                reset_rt_state()
+            db.delete(m)
+            db.commit()
+        return True, "会议已删除。"
+    except Exception as exc:
+        return False, f"删除失败：{exc}"
+
+
 def prepare_meeting(db: Session, meeting: Meeting) -> None:
     if meeting.segments:
         return

@@ -494,6 +494,41 @@ class RealtimePage(QWidget):
 # 会议管理页
 # ---------------------------------------------------------------------------
 
+class _MeetingListRow(QWidget):
+    """会议历史列表的自定义行控件：左侧显示会议信息，右侧为删除按钮（仅秘书可见）。"""
+
+    def __init__(self, meeting: dict, page: "MeetingListPage"):
+        super().__init__(page)
+        self.meeting_id = meeting["id"]
+        self.page = page
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(10)
+
+        info = QLabel(f"#{meeting['id']} · {meeting['title']}（{meeting['status']}）｜{meeting['created_at']}｜跟踪任务 {meeting['action_count']}")
+        info.setWordWrap(True)
+        layout.addWidget(info, 1)
+
+        if core.can_edit():
+            del_btn = QPushButton("删除")
+            del_btn.setObjectName("StopBtn")
+            del_btn.setMaximumWidth(60)
+            del_btn.setToolTip("删除此会议及其转写、决策、任务和日志")
+            del_btn.clicked.connect(self._confirm_delete)
+            layout.addWidget(del_btn)
+
+    def _confirm_delete(self):
+        reply = QMessageBox.question(
+            self,
+            "确认删除",
+            f"确定要删除会议 #{self.meeting_id} 吗？\n\n该操作将同步删除其转写片段、决策、任务及操作日志，不可恢复。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self.page._delete_meeting(self.meeting_id)
+
+
 class MeetingListPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -549,12 +584,23 @@ class MeetingListPage(QWidget):
         self.file_path = None
         self.refresh()
 
+    def _delete_meeting(self, meeting_id: int):
+        ok, msg = core.delete_meeting(meeting_id)
+        if not ok:
+            show_error(self, msg)
+        else:
+            show_info(self, msg)
+        self.refresh()
+
     def refresh(self):
         self.list_widget.clear()
         for m in load_meetings():
-            item = QListWidgetItem(f"#{m['id']} · {m['title']}（{m['status']}）｜{m['created_at']}｜跟踪任务 {m['action_count']}")
+            item = QListWidgetItem()
+            row = _MeetingListRow(m, self)
+            item.setSizeHint(row.sizeHint())
             item.setData(Qt.UserRole, m["id"])
             self.list_widget.addItem(item)
+            self.list_widget.setItemWidget(item, row)
 
     def activate(self):
         self.refresh()
