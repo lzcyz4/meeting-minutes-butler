@@ -397,16 +397,27 @@ class LoginDialog(QDialog):
 
         bly.addLayout(form)
 
+        btn = QPushButton("登 录")
+        btn.setObjectName("PrimaryBtn")
+        btn.setMinimumHeight(44)
+        btn.setDefault(True)
+        btn.setStyleSheet(
+            "QPushButton { background:#2563eb; color:#ffffff; border:none; "
+            "border-radius:10px; padding:10px 20px; font-size:15px; font-weight:700; }"
+            "QPushButton:hover { background:#1d4ed8; }"
+            "QPushButton:pressed { background:#1e40af; }"
+        )
+        btn.clicked.connect(self.try_login)
+        bly.addWidget(btn)
+
+        enter_hint = QLabel("按 Enter 键也可登录")
+        enter_hint.setObjectName("Hint")
+        enter_hint.setAlignment(Qt.AlignCenter)
+        bly.addWidget(enter_hint)
+
         hint = QLabel("演示账号：\n· 高管 exec（决策终审权：确认/否决决策）\n· 秘书 sec（录入维护：创建/编辑会议与任务）\n密码请向管理员索取或由系统部署文档获取。")
         hint.setObjectName("Hint")
         bly.addWidget(hint)
-
-        btn = QPushButton("登 录")
-        btn.setObjectName("PrimaryBtn")
-        btn.setMinimumHeight(42)
-        btn.setDefault(True)
-        btn.clicked.connect(self.try_login)
-        bly.addWidget(btn)
 
         self.user_edit.returnPressed.connect(btn.click)
 
