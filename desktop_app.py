@@ -162,6 +162,15 @@ QPushButton#PrimaryBtn:pressed { background: #1e40af; }
 QPushButton#StopBtn { background: #dc2626; color: #ffffff; border: none; }
 QPushButton#StopBtn:hover { background: #b91c1c; }
 QPushButton#StopBtn:pressed { background: #991b1b; }
+QPushButton#ApproveBtn { background: #059669; color: #ffffff; border: none; }
+QPushButton#ApproveBtn:hover { background: #047857; }
+QPushButton#ApproveBtn:pressed { background: #065f46; }
+
+/* 只读状态标签（秘书视角下的决策状态） */
+QLabel#MutedTag { color: #64748b; background: #f1f5f9; border: 1px solid #e2e8f0;
+    border-radius: 8px; padding: 6px 12px; font-weight: 600; }
+QLabel#PendingTitle { color: #b45309; font-weight: 700; font-size: 13px; }
+QLabel#ApprovedTitle { color: #047857; font-weight: 700; font-size: 13px; }
 
 /* ===================== 列表（会议历史） ===================== */
 QListWidget { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; outline: 0; padding: 8px; }
@@ -388,7 +397,7 @@ class LoginDialog(QDialog):
 
         bly.addLayout(form)
 
-        hint = QLabel("演示账号：\n· 高管 exec / exec123（只读查看）\n· 秘书 sec / sec123（可编辑维护）")
+        hint = QLabel("演示账号：\n· 高管 exec / exec123（决策终审权：确认/否决决策）\n· 秘书 sec / sec123（录入维护：创建/编辑会议与任务）")
         hint.setObjectName("Hint")
         bly.addWidget(hint)
 
@@ -1130,11 +1139,19 @@ class DetailPage(QWidget):
             bl = QVBoxLayout(box)
             for d in decisions:
                 row = QHBoxLayout()
-                row.addWidget(QLabel(f"{d.content}\n原文：{d.source_text}"))
-                if core.can_edit():
-                    btn = QPushButton("已确认" if d.confirmed else "待确认")
+                txt = QLabel(f"{d.content}\n原文：{d.source_text}")
+                txt.setWordWrap(True)
+                row.addWidget(txt, 1)
+                if core.can_confirm():
+                    btn = QPushButton("已确认 ✓" if d.confirmed else "确认决策")
+                    btn.setObjectName("PrimaryBtn" if d.confirmed else "ApproveBtn")
+                    btn.setIcon(std_icon(QStyle.SP_DialogApplyButton))
                     btn.clicked.connect(lambda _=False, d=d: self._toggle_decision(d.id))
                     row.addWidget(btn)
+                else:
+                    tag = QLabel("✅ 已确认" if d.confirmed else "🔒 待高管确认")
+                    tag.setObjectName("MutedTag")
+                    row.addWidget(tag)
                 bl.addLayout(row)
             layout.addWidget(box)
 
@@ -1314,7 +1331,7 @@ class DetailPage(QWidget):
             decisions = db.scalars(core.select(core.Decision).where(core.Decision.meeting_id == meeting_id)).all()
             linked = decisions[0] if decisions else None
             if linked is None:
-                linked = core.Decision(meeting_id=meeting_id, content="人工补录的待办事项", source_text="会议后人工补录。", confirmed=True)
+                linked = core.Decision(meeting_id=meeting_id, content="人工补录的待办事项", source_text="会议后人工补录。", confirmed=False)
                 db.add(linked)
                 db.flush()
                 core.log_decision_change(db, linked, "人工新增", "为人工补录任务创建关联决策。")
@@ -1383,6 +1400,23 @@ class DashboardPage(QWidget):
         self.overview_scroll.setWidget(self.overview_inner)
         root.addWidget(self.overview_scroll, 0)
 
+        # 高管专属：待我确认决策（终审权）
+        self.pending_group = QGroupBox("待我确认决策 · 高管终审权")
+        self.pending_group.setObjectName("PendingGroup")
+        add_shadow(self.pending_group)
+        pg_layout = QVBoxLayout(self.pending_group)
+        self.pending_scroll = QScrollArea()
+        self.pending_scroll.setWidgetResizable(True)
+        self.pending_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.pending_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.pending_inner = QWidget()
+        self.pending_area = QHBoxLayout(self.pending_inner)
+        self.pending_area.setContentsMargins(0, 0, 0, 0)
+        self.pending_area.setSpacing(14)
+        self.pending_scroll.setWidget(self.pending_inner)
+        pg_layout.addWidget(self.pending_scroll)
+        root.addWidget(self.pending_group, 0)
+
         self.warn_label = QLabel("")
         self.warn_label.setObjectName("Hint")
         self.warn_label.setWordWrap(True)
@@ -1422,6 +1456,54 @@ class DashboardPage(QWidget):
         ly.addWidget(val_lab)
         return card
 
+    def _render_pending(self, decisions, meetings):
+        """高管专属：渲染待确认决策列表；秘书或无待办时隐藏该区。"""
+        # 清空旧内容
+        while self.pending_area.count():
+            item = self.pending_area.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if not core.can_confirm():
+            self.pending_group.setVisible(False)
+            return
+
+        self.pending_group.setVisible(True)
+        title_by_id = {m.id: m.title for m in meetings}
+        pending = [d for d in decisions if not d.confirmed]
+        if not pending:
+            label = QLabel("🎉 暂无待确认决策，所有决策均已由您终审。")
+            label.setObjectName("ApprovedTitle")
+            self.pending_area.addWidget(label)
+            return
+
+        for d in pending:
+            card = HoverCard()
+            card.setMinimumWidth(260)
+            cl = QVBoxLayout(card)
+            cl.setSpacing(6)
+            head = QLabel(f"会议：{title_by_id.get(d.meeting_id, d.meeting_id)}")
+            head.setObjectName("PendingTitle")
+            cl.addWidget(head)
+            cl.addWidget(QLabel(d.content))
+            cl.addWidget(QLabel(f"原文依据：{d.source_text}"))
+            btn = QPushButton("确认此决策")
+            btn.setObjectName("ApproveBtn")
+            btn.setIcon(std_icon(QStyle.SP_DialogApplyButton))
+            btn.clicked.connect(lambda _=False, did=d.id: self._confirm_decision(did))
+            cl.addWidget(btn)
+            self.pending_area.addWidget(card)
+
+    def _confirm_decision(self, decision_id):
+        """高管在面板上一键确认决策（终审）。"""
+        with core.SessionLocal() as db:
+            d = db.get(core.Decision, decision_id)
+            if d and not d.confirmed:
+                d.confirmed = True
+                core.log_decision_change(db, d, "高管终审确认", "高管在决策追踪看板确认了该决策。")
+                db.commit()
+        self.refresh()
+
     def refresh(self):
         # 概览
         while self.overview.count():
@@ -1429,7 +1511,7 @@ class DashboardPage(QWidget):
             if item.widget():
                 item.widget().deleteLater()
         live = core._get_live_meeting()
-        actions, decisions = [], []
+        actions, decisions, meetings = [], [], []
         with core.SessionLocal() as db:
             if live is not None and live.processing_status == "进行中":
                 self.warn_label.setText(f"🔴 实时处理中：{live.title}（看板同步刷新）")
@@ -1437,6 +1519,7 @@ class DashboardPage(QWidget):
                 self.warn_label.setText("")
             actions = db.scalars(core.select(core.ActionItem).order_by(core.ActionItem.updated_at.desc())).all()
             decisions = db.scalars(core.select(core.Decision)).all()
+            meetings = db.scalars(core.select(core.Meeting)).all()
         buckets = {s: [] for s in core.STATUSES}
         for a in actions:
             buckets[core.effective_status(a)].append(a)
@@ -1444,10 +1527,15 @@ class DashboardPage(QWidget):
         high_risk = [a for a in actions if a.risk_level == "高" and core.effective_status(a) != "已完成"]
         total_impact = sum(a.impact_amount or 0 for a in actions)
         confirmed = sum(1 for d in decisions if d.confirmed)
+        pending = sum(1 for d in decisions if not d.confirmed)
+        self.overview.addWidget(self._metric_box("待确认决策", pending, QStyle.SP_MessageBoxQuestion))
         self.overview.addWidget(self._metric_box("已确认决策", f"{confirmed}/{len(decisions)}", QStyle.SP_DialogApplyButton))
         self.overview.addWidget(self._metric_box("未完成高优任务", len(high_priority), QStyle.SP_ArrowUp))
         self.overview.addWidget(self._metric_box("未关闭高风险事项", len(high_risk), QStyle.SP_MessageBoxWarning))
         self.overview.addWidget(self._metric_box("关联金额", core.format_amount(total_impact) if total_impact else "未填写", QStyle.SP_DialogSaveButton))
+
+        # 高管专属：待我确认决策（终审权）
+        self._render_pending(decisions, meetings)
 
         # 预警
         today = date.today()
