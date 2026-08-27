@@ -127,11 +127,12 @@ QGroupBox::title {
 
 /* ===================== 输入控件 ===================== */
 QLineEdit, QTextEdit, QComboBox, QDateEdit, QSpinBox {
-    border: 1px solid #cbd5e1;
+    border: 1.5px solid #cbd5e1;
     border-radius: 9px;
-    padding: 8px 11px;
+    padding: 8px 12px;
     background: #ffffff;
     color: #0f172a;
+    min-height: 24px;
     selection-background-color: #bfdbfe;
 }
 QLineEdit:focus, QTextEdit:focus, QComboBox:focus, QDateEdit:focus, QSpinBox:focus {
@@ -356,6 +357,13 @@ class LoginDialog(QDialog):
         self.pass_edit = QLineEdit()
         self.pass_edit.setPlaceholderText("密码")
         self.pass_edit.setEchoMode(QLineEdit.Password)
+        for edit in (self.user_edit, self.pass_edit):
+            edit.setMinimumHeight(40)
+            edit.setStyleSheet(
+                "QLineEdit { color:#0f172a; background:#ffffff; border:1.5px solid #cbd5e1; "
+                "border-radius:8px; padding:8px 14px; font-size:15px; }"
+                "QLineEdit:focus { border:2px solid #2563eb; }"
+            )
         form.addRow("用户名", self.user_edit)
         form.addRow("密码", self.pass_edit)
         bly.addLayout(form)

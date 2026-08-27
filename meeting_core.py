@@ -1172,16 +1172,17 @@ def get_services() -> tuple[SpeechService, IntelligenceService]:
 # 数据库初始化与迁移
 # ---------------------------------------------------------------------------
 
-def init_db() -> None:
+def init_db(seed_demo: bool = False) -> None:
     DATA_DIR.mkdir(exist_ok=True)
     UPLOAD_DIR.mkdir(exist_ok=True)
     Base.metadata.create_all(engine)
     migrate_action_item_schema()
     migrate_transcript_segments_schema()
     migrate_meetings_schema()
-    with SessionLocal() as db:
-        if db.scalar(select(Meeting.id).limit(1)) is None:
-            seed_demo_meeting(db)
+    if seed_demo:
+        with SessionLocal() as db:
+            if db.scalar(select(Meeting.id).limit(1)) is None:
+                seed_demo_meeting(db)
 
 
 def migrate_transcript_segments_schema() -> None:
