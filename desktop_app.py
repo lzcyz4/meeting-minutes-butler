@@ -333,7 +333,7 @@ class LoginDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("会议纪要管家 · 登录")
         self.setModal(True)
-        self.setFixedSize(420, 400)
+        self.setFixedSize(420, 520)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -397,7 +397,7 @@ class LoginDialog(QDialog):
 
         bly.addLayout(form)
 
-        hint = QLabel("演示账号：\n· 高管 exec / exec123（决策终审权：确认/否决决策）\n· 秘书 sec / sec123（录入维护：创建/编辑会议与任务）")
+        hint = QLabel("演示账号：\n· 高管 exec（决策终审权：确认/否决决策）\n· 秘书 sec（录入维护：创建/编辑会议与任务）\n密码请向管理员索取或由系统部署文档获取。")
         hint.setObjectName("Hint")
         bly.addWidget(hint)
 
@@ -1751,6 +1751,7 @@ class MainWindow(QMainWindow):
     def _logout(self):
         core.logout_user()
         core.reset_rt_state()
+        self._relogin_requested = True
         self.close()
 
     def get_open_audio_path(self):
@@ -1768,13 +1769,15 @@ def main():
     app.setStyleSheet(STYLESHEET)
     while True:
         dlg = LoginDialog()
-        if dlg.exec() == QDialog.Accepted:
-            break
-        else:
+        if dlg.exec() != QDialog.Accepted:
             return
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec())
+        window = MainWindow()
+        window.show()
+        exit_code = app.exec()
+        if getattr(window, "_relogin_requested", False):
+            window.deleteLater()
+            continue
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":
