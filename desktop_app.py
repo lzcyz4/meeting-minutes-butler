@@ -410,7 +410,7 @@ class LoginDialog(QDialog):
         btn.clicked.connect(self.try_login)
         bly.addWidget(btn)
 
-        enter_hint = QLabel("按 Enter 键也可登录")
+        enter_hint = QLabel("请登录账号")
         enter_hint.setObjectName("Hint")
         enter_hint.setAlignment(Qt.AlignCenter)
         bly.addWidget(enter_hint)
@@ -438,7 +438,7 @@ class LoginDialog(QDialog):
     def try_login(self) -> None:
         user = core.login_user(self.user_edit.text(), self.pass_edit.text())
         if user is None:
-            show_error(self, "用户名或密码错误。演示账号：exec/exec123（高管），sec/sec123（秘书）。")
+            show_error(self, "用户名或密码错误。")
             return
         self.accept()
 
