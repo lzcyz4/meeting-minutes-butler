@@ -17,40 +17,40 @@
 | 组件 | 技术 |
 |------|------|
 | 桌面 UI | PySide6（Qt 6 Python 绑定） |
-| 实时 ASR | 讯飞实时语音转写 WebSocket API（`rtasr.xfyun.cn/v1/ws`） |
-| 批量 ASR | 讯飞长语音转写 HTTP API（`raasr.xfyun.cn/api`） |
-| 大模型 | 讯飞星火 4.0Ultra（OpenAI 兼容接口） |
+| 实时语音识别 | 讯飞实时语音转写 WebSocket API（`rtasr.xfyun.cn/v1/ws`） |
+| 批量语音识别 | 讯飞长语音转写 HTTP API（`raasr.xfyun.cn/api`） |
+| 大语言模型 | 讯飞星火 4.0 Ultra（OpenAI 兼容接口） |
 | 音频处理 | `sounddevice`（麦克风/系统音频采集）+ mutagen + miniaudio + numpy |
 | 数据库 | SQLAlchemy 2.0 + SQLite |
 | 文档导出 | python-docx |
 | WebSocket 客户端 | websocket-client |
 | 配置管理 | python-dotenv（自动加载 `.env`） |
 
-## 环境要求
+##环境要求
 
-- **Python 3.10+**（建议 3.11+；开发验证环境为 3.13）
+- **Python 3.10+**（建议使用 3.11+；开发验证环境为 3.13）
 - 操作系统：Windows / macOS / Linux 均可
 - 麦克风（仅在使用「麦克风录音」功能时需要）
 - 无需本地 ffmpeg：音频转码由 `miniaudio + numpy` 纯 Python 实现
 
-## 快速开始
+##快速开始
 
-### 1. 克隆并创建虚拟环境
+###1. 克隆并创建虚拟环境
 
 ```powershell
 git clone <你的仓库地址>
-cd codex-list
+cd 文件路径
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1        # Windows
-# source .venv/bin/activate        # macOS / Linux
+.\\.venv\\Scripts\\Activate.ps1 # Windows
+# source .venv/bin/activate # macOS / Linux
 pip install -r requirements.txt
 ```
 
-### 2. 配置讯飞凭据
+###2. 配置讯飞凭据
 
 任选其一：
 
-**方式 A：`.env` 文件（推荐）**
+**方式 A：`.env`文件（推荐）**
 
 复制模板并填入你的密钥：
 
