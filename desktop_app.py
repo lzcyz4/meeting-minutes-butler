@@ -324,7 +324,7 @@ class LoginDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("会议纪要管家 · 登录")
         self.setModal(True)
-        self.setFixedSize(420, 360)
+        self.setFixedSize(420, 400)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
