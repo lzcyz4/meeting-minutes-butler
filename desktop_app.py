@@ -324,7 +324,7 @@ class LoginDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("会议纪要管家 · 登录")
         self.setModal(True)
-        self.setFixedSize(400, 300)
+        self.setFixedSize(420, 360)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -346,26 +346,46 @@ class LoginDialog(QDialog):
         body = QWidget()
         body.setStyleSheet("background:#ffffff;")
         bly = QVBoxLayout(body)
-        bly.setContentsMargins(32, 24, 32, 24)
-        bly.setSpacing(12)
+        bly.setContentsMargins(32, 26, 32, 26)
+        bly.setSpacing(16)
 
         form = QFormLayout()
-        form.setVerticalSpacing(12)
-        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(18)
+        form.setHorizontalSpacing(12)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+
         self.user_edit = QLineEdit()
         self.user_edit.setPlaceholderText("用户名")
+        self._style_login_edit(self.user_edit)
+        form.addRow("用户名", self.user_edit)
+
+        # 密码行：输入框 + 显示/隐藏按钮
         self.pass_edit = QLineEdit()
         self.pass_edit.setPlaceholderText("密码")
         self.pass_edit.setEchoMode(QLineEdit.Password)
-        for edit in (self.user_edit, self.pass_edit):
-            edit.setMinimumHeight(40)
-            edit.setStyleSheet(
-                "QLineEdit { color:#0f172a; background:#ffffff; border:1.5px solid #cbd5e1; "
-                "border-radius:8px; padding:8px 14px; font-size:15px; }"
-                "QLineEdit:focus { border:2px solid #2563eb; }"
-            )
-        form.addRow("用户名", self.user_edit)
-        form.addRow("密码", self.pass_edit)
+        self._style_login_edit(self.pass_edit)
+        self.pass_edit.returnPressed.connect(self.try_login)
+
+        self.show_pass_btn = QPushButton("显示")
+        self.show_pass_btn.setCheckable(True)
+        self.show_pass_btn.setFixedWidth(56)
+        self.show_pass_btn.setMinimumHeight(40)
+        self.show_pass_btn.setStyleSheet(
+            "QPushButton { background:#f1f5f9; color:#475569; border:1.5px solid #cbd5e1; "
+            "border-radius:8px; padding:0 8px; font-size:12px; font-weight:600; }"
+            "QPushButton:checked { background:#eff6ff; color:#2563eb; border-color:#2563eb; }"
+            "QPushButton:hover { background:#e2e8f0; }"
+        )
+        self.show_pass_btn.toggled.connect(self._toggle_password_visibility)
+
+        pass_row = QWidget()
+        pass_ly = QHBoxLayout(pass_row)
+        pass_ly.setContentsMargins(0, 0, 0, 0)
+        pass_ly.setSpacing(8)
+        pass_ly.addWidget(self.pass_edit, 1)
+        pass_ly.addWidget(self.show_pass_btn)
+        form.addRow("密码", pass_row)
+
         bly.addLayout(form)
 
         hint = QLabel("演示账号：\n· 高管 exec / exec123（只读查看）\n· 秘书 sec / sec123（可编辑维护）")
@@ -374,15 +394,26 @@ class LoginDialog(QDialog):
 
         btn = QPushButton("登 录")
         btn.setObjectName("PrimaryBtn")
-        btn.setMinimumHeight(40)
+        btn.setMinimumHeight(42)
         btn.setDefault(True)
         btn.clicked.connect(self.try_login)
         bly.addWidget(btn)
 
         self.user_edit.returnPressed.connect(btn.click)
-        self.pass_edit.returnPressed.connect(btn.click)
 
         root.addWidget(body, 1)
+
+    def _style_login_edit(self, edit: QLineEdit) -> None:
+        edit.setMinimumHeight(40)
+        edit.setStyleSheet(
+            "QLineEdit { color:#0f172a; background:#ffffff; border:1.5px solid #cbd5e1; "
+            "border-radius:8px; padding:8px 14px; font-size:15px; }"
+            "QLineEdit:focus { border:2px solid #2563eb; }"
+        )
+
+    def _toggle_password_visibility(self, checked: bool) -> None:
+        self.pass_edit.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password)
+        self.show_pass_btn.setText("隐藏" if checked else "显示")
 
     def try_login(self) -> None:
         user = core.login_user(self.user_edit.text(), self.pass_edit.text())
