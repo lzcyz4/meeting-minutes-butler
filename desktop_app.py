@@ -6,11 +6,13 @@ Word 导出、角色权限等）。交互方式由网页访问替换为菜单、
 
 运行：``python desktop_app.py``
 """
+
 from __future__ import annotations
 
 import os
 import sys
 import time
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -23,18 +25,19 @@ from PySide6.QtCharts import (
     QLineSeries,
     QValueAxis,
 )
-from PySide6.QtCore import QDate, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont
+from PySide6.QtCore import QDate, QEvent, Qt, QThread, QTimer, QPropertyAnimation, QSize, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
-    QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
     QFrame,
+    QGraphicsDropShadowEffect,
+    QGraphicsOpacityEffect,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -44,12 +47,14 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -61,24 +66,204 @@ import meeting_core as core
 
 
 # ---------------------------------------------------------------------------
+# 设计系统（Design Tokens）
+# ---------------------------------------------------------------------------
+
+# 配色（协调、舒适的企业级蓝灰体系）
+COLOR = {
+    "bg": "#f1f5f9",          # 内容区背景
+    "surface": "#ffffff",     # 卡片/表面
+    "border": "#e2e8f0",      # 描边
+    "ink": "#0f172a",         # 主文字
+    "muted": "#64748b",       # 次级文字
+    "brand": "#2563eb",       # 品牌蓝（主操作）
+    "brand_d": "#1d4ed8",     # 品牌蓝-悬停
+    "brand_p": "#1e40af",     # 品牌蓝-按下
+    "danger": "#dc2626",      # 危险红
+    "danger_d": "#b91c1c",
+    "success": "#16a34a",
+    "warning": "#d97706",
+    "sidebar": "#0f172a",     # 侧边栏
+    "sidebar_2": "#1e293b",   # 侧边栏悬停/选中底
+    "sidebar_text": "#cbd5e1",
+}
+
+STYLESHEET = """
+/* ===================== 基础 ===================== */
+QMainWindow, QWidget {
+    background-color: #f1f5f9;
+    color: #0f172a;
+    font-family: "Microsoft YaHei UI", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    font-size: 14px;
+}
+QLabel#HeaderTitle { font-size: 21px; font-weight: 700; color: #0f172a; }
+QLabel#PageSubtitle { font-size: 13px; color: #64748b; line-height: 1.5; }
+QLabel#Hint { color: #64748b; font-size: 12px; }
+QLabel#Brand { font-size: 18px; font-weight: 800; color: #ffffff; }
+QLabel#BrandSub { font-size: 11px; color: #94a3b8; }
+QLabel#UserChip { font-size: 12px; color: #cbd5e1; }
+QLabel#MetricTitle { font-size: 12px; color: #64748b; font-weight: 600; }
+QLabel#MetricValue { font-size: 26px; font-weight: 800; color: #2563eb; }
+QLabel#RowText { font-size: 13px; color: #0f172a; }
+
+/* ===================== 卡片 ===================== */
+QGroupBox {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    margin-top: 16px;
+    padding: 16px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 14px;
+    top: 8px;
+    padding: 0 6px;
+    background: #ffffff;
+    color: #334155;
+    font-weight: 700;
+    font-size: 13px;
+}
+
+/* ===================== 输入控件 ===================== */
+QLineEdit, QTextEdit, QComboBox, QDateEdit, QSpinBox {
+    border: 1px solid #cbd5e1;
+    border-radius: 9px;
+    padding: 8px 11px;
+    background: #ffffff;
+    color: #0f172a;
+    selection-background-color: #bfdbfe;
+}
+QLineEdit:focus, QTextEdit:focus, QComboBox:focus, QDateEdit:focus, QSpinBox:focus {
+    border: 1.5px solid #2563eb;
+}
+QLineEdit:disabled, QTextEdit:disabled, QComboBox:disabled {
+    background: #f8fafc; color: #94a3b8;
+}
+QTextEdit { line-height: 1.5; }
+QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 28px; border: none; }
+QComboBox QAbstractItemView {
+    background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px;
+    selection-background-color: #eff6ff; padding: 4px;
+}
+
+/* ===================== 按钮 ===================== */
+QPushButton {
+    background: #ffffff; color: #334155; border: 1px solid #cbd5e1;
+    border-radius: 9px; padding: 9px 16px; font-weight: 600;
+}
+QPushButton:hover { background: #f8fafc; border-color: #94a3b8; }
+QPushButton:pressed { background: #eef2f7; }
+QPushButton:disabled { background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0; }
+QPushButton#PrimaryBtn { background: #2563eb; color: #ffffff; border: none; }
+QPushButton#PrimaryBtn:hover { background: #1d4ed8; }
+QPushButton#PrimaryBtn:pressed { background: #1e40af; }
+QPushButton#StopBtn { background: #dc2626; color: #ffffff; border: none; }
+QPushButton#StopBtn:hover { background: #b91c1c; }
+QPushButton#StopBtn:pressed { background: #991b1b; }
+
+/* ===================== 列表（会议历史） ===================== */
+QListWidget { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; outline: 0; padding: 8px; }
+QListWidget::item { padding: 0; border: none; }
+
+/* 会议历史行卡片 */
+QWidget#Row { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; }
+QWidget#Row:hover { background: #f8fafc; border-color: #bfdbfe; }
+
+/* ===================== 侧边栏导航 ===================== */
+QWidget#Sidebar { background: #0f172a; border: none; }
+QListWidget#Nav { background: transparent; border: none; outline: 0; padding: 6px; }
+QListWidget#Nav::item {
+    color: #cbd5e1; padding: 12px 14px; border-radius: 10px; margin: 3px 8px; spacing: 10px;
+}
+QListWidget#Nav::item:hover { background: #1e293b; color: #ffffff; }
+QListWidget#Nav::item:selected { background: #2563eb; color: #ffffff; }
+QListWidget#Nav::item:selected:hover { background: #1d4ed8; }
+
+/* ===================== 表格 ===================== */
+QTableWidget {
+    background: #ffffff; gridline-color: #eef2f7; border: 1px solid #e2e8f0;
+    border-radius: 10px; alternate-background-color: #f8fafc;
+}
+QHeaderView::section { background: #f1f5f9; color: #475569; border: none; padding: 8px; font-weight: 700; }
+
+/* ===================== 进度条 ===================== */
+QProgressBar {
+    border: 1px solid #e2e8f0; border-radius: 8px; background: #eef2f7;
+    text-align: center; color: #334155; height: 16px;
+}
+QProgressBar::chunk { background: #2563eb; border-radius: 8px; }
+
+/* ===================== 滚动条 ===================== */
+QScrollBar:vertical { background: #f1f5f9; width: 10px; border-radius: 5px; }
+QScrollBar::handle:vertical { background: #cbd5e1; border-radius: 5px; min-height: 30px; }
+QScrollBar::handle:vertical:hover { background: #94a3b8; }
+QScrollBar:horizontal { background: #f1f5f9; height: 10px; border-radius: 5px; }
+QScrollBar::handle:horizontal { background: #cbd5e1; border-radius: 5px; min-width: 30px; }
+QScrollArea { border: none; background: transparent; }
+
+/* ===================== 状态栏 / 对话框 ===================== */
+QStatusBar { background: #ffffff; color: #64748b; border-top: 1px solid #e2e8f0; }
+QDialog { background: #ffffff; }
+"""
+
+
+# ---------------------------------------------------------------------------
 # 通用工具
 # ---------------------------------------------------------------------------
 
-STYLESHEET = """
-QMainWindow, QWidget { background-color: #f5f6f8; font-family: "Microsoft YaHei", "PingFang SC", sans-serif; }
-QGroupBox { border: 1px solid #d0d5dd; border-radius: 6px; margin-top: 10px; padding: 10px; }
-QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #1f6feb; font-weight: bold; }
-QPushButton { background-color: #1f6feb; color: white; border: none; border-radius: 5px; padding: 6px 14px; }
-QPushButton:hover { background-color: #1a5fc4; }
-QPushButton:disabled { background-color: #b6c2d4; }
-QPushButton#StopBtn { background-color: #d64545; }
-QPushButton#StopBtn:hover { background-color: #b53636; }
-QLineEdit, QTextEdit, QComboBox, QDateEdit, QSpinBox { border: 1px solid #c4cbd4; border-radius: 4px; padding: 4px; background: white; }
-QLabel#HeaderTitle { font-size: 18px; font-weight: bold; }
-QLabel#Hint { color: #6b7280; }
-QListWidget { background: white; border: 1px solid #d0d5dd; border-radius: 6px; }
-QTableWidget { background: white; gridline-color: #e3e8ef; }
-"""
+def std_icon(sp: QStyle.StandardPixmap) -> QIcon:
+    """取 Qt 内置标准图标（离线可用，无需外部资源）。"""
+    return QApplication.style().standardIcon(sp)
+
+
+def add_shadow(widget, radius: int = 16, y: int = 4, opacity: int = 45):
+    """为控件附加静态柔和阴影，强化卡片层次。"""
+    sh = QGraphicsDropShadowEffect(widget)
+    sh.setBlurRadius(radius)
+    sh.setOffset(0, y)
+    sh.setColor(QColor(15, 23, 42, opacity))
+    widget.setGraphicsEffect(sh)
+    return sh
+
+
+class HoverCard(QFrame):
+    """带悬停抬升微交互的卡片（用于看板指标卡等核心组件）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("Card")
+        self.setStyleSheet("QFrame#Card{background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;}")
+        self._sh = QGraphicsDropShadowEffect(self)
+        self._sh.setBlurRadius(16)
+        self._sh.setOffset(0, 4)
+        self._sh.setColor(QColor(15, 23, 42, 40))
+        self.setGraphicsEffect(self._sh)
+
+    def enterEvent(self, ev: QEvent) -> None:
+        self._sh.setBlurRadius(26)
+        self._sh.setOffset(0, 9)
+        self._sh.setColor(QColor(15, 23, 42, 75))
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev: QEvent) -> None:
+        self._sh.setBlurRadius(16)
+        self._sh.setOffset(0, 4)
+        self._sh.setColor(QColor(15, 23, 42, 40))
+        super().leaveEvent(ev)
+
+
+def fade_in(widget, duration: int = 220) -> None:
+    """页面切换时的淡入微动效。"""
+    eff = QGraphicsOpacityEffect(widget)
+    widget.setGraphicsEffect(eff)
+    anim = QPropertyAnimation(eff, b"opacity")
+    anim.setDuration(duration)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    anim.finished.connect(lambda: widget.setGraphicsEffect(None))
+    widget._fade_anim = anim  # 防止被 GC
+    anim.start()
 
 
 def show_error(parent, text: str) -> None:
@@ -112,6 +297,23 @@ def load_meetings() -> list[dict]:
     return out
 
 
+def page_header(title: str, subtitle: str) -> tuple[QLabel, QLabel]:
+    """统一的页面标题 + 副标题，保证排版一致。"""
+    t = QLabel(title)
+    t.setObjectName("HeaderTitle")
+    s = QLabel(subtitle)
+    s.setObjectName("PageSubtitle")
+    s.setWordWrap(True)
+    return t, s
+
+
+def py_to_qdate(d):
+    """将 Python date 转为 QDate（兼容本环境 PySide6 版本）。"""
+    if d is None:
+        return QDate.currentDate()
+    return QDate(d.year, d.month, d.day)
+
+
 # ---------------------------------------------------------------------------
 # 登录对话框
 # ---------------------------------------------------------------------------
@@ -121,25 +323,58 @@ class LoginDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("会议纪要管家 · 登录")
         self.setModal(True)
-        self.setFixedSize(360, 220)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("面向企业高管的会议纪要、实时流数据与决策追踪系统"))
+        self.setFixedSize(400, 300)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # 品牌横幅
+        banner = QWidget()
+        banner.setStyleSheet(f"background:{COLOR['brand']};")
+        bl = QVBoxLayout(banner)
+        bl.setContentsMargins(28, 22, 28, 22)
+        title = QLabel("会议纪要管家")
+        title.setStyleSheet("color:#ffffff;font-size:24px;font-weight:800;")
+        sub = QLabel("面向企业高管的实时流数据与决策追踪系统")
+        sub.setStyleSheet("color:#dbeafe;font-size:12px;")
+        bl.addWidget(title)
+        bl.addWidget(sub)
+        root.addWidget(banner)
+
+        # 表单区
+        body = QWidget()
+        body.setStyleSheet("background:#ffffff;")
+        bly = QVBoxLayout(body)
+        bly.setContentsMargins(32, 24, 32, 24)
+        bly.setSpacing(12)
+
         form = QFormLayout()
+        form.setVerticalSpacing(12)
+        form.setHorizontalSpacing(10)
         self.user_edit = QLineEdit()
+        self.user_edit.setPlaceholderText("用户名")
         self.pass_edit = QLineEdit()
+        self.pass_edit.setPlaceholderText("密码")
         self.pass_edit.setEchoMode(QLineEdit.Password)
         form.addRow("用户名", self.user_edit)
         form.addRow("密码", self.pass_edit)
-        layout.addLayout(form)
-        hint = QLabel("演示账号：\n- 高管 exec / exec123（只读查看）\n- 秘书 sec / sec123（可编辑维护）")
+        bly.addLayout(form)
+
+        hint = QLabel("演示账号：\n· 高管 exec / exec123（只读查看）\n· 秘书 sec / sec123（可编辑维护）")
         hint.setObjectName("Hint")
-        layout.addWidget(hint)
-        btn = QPushButton("登录")
+        bly.addWidget(hint)
+
+        btn = QPushButton("登 录")
+        btn.setObjectName("PrimaryBtn")
+        btn.setMinimumHeight(40)
         btn.setDefault(True)
         btn.clicked.connect(self.try_login)
-        layout.addWidget(btn)
+        bly.addWidget(btn)
+
         self.user_edit.returnPressed.connect(btn.click)
         self.pass_edit.returnPressed.connect(btn.click)
+
+        root.addWidget(body, 1)
 
     def try_login(self) -> None:
         user = core.login_user(self.user_edit.text(), self.pass_edit.text())
@@ -157,9 +392,11 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("讯飞开放平台配置")
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(460)
         cfg = core.load_config()
         layout = QFormLayout(self)
+        layout.setSpacing(12)
+        layout.setContentsMargins(24, 24, 24, 24)
         self.app_id = QLineEdit(cfg["app_id"])
         self.asr_key = QLineEdit(cfg["asr_key"])
         self.llm_key = QLineEdit(cfg["llm_key"])
@@ -186,12 +423,23 @@ class AboutDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("关于")
-        self.setFixedSize(420, 200)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("会议纪要管家"))
-        layout.addWidget(QLabel("面向企业高管的会议纪要、实时流数据与决策追踪系统"))
-        layout.addWidget(QLabel("桌面版（PySide6）· 毕业设计作品"))
-        layout.addWidget(QLabel("技术栈：PySide6 + SQLAlchemy + 讯飞实时语音转写 + 星火大模型"))
+        self.setFixedSize(460, 230)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 24)
+        root.setSpacing(10)
+        title = QLabel("会议纪要管家")
+        title.setStyleSheet("font-size:22px;font-weight:800;color:#2563eb;")
+        root.addWidget(title)
+        for text in [
+            "面向企业高管的会议纪要、实时流数据与决策追踪系统",
+            "桌面版（PySide6）· 毕业设计作品",
+            "技术栈：PySide6 + SQLAlchemy + 讯飞实时语音转写 + 星火大模型",
+        ]:
+            lab = QLabel(text)
+            lab.setObjectName("Hint")
+            lab.setWordWrap(True)
+            root.addWidget(lab)
+        root.addStretch(1)
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +458,7 @@ class RealtimePage(QWidget):
         self.stack.addWidget(self.setup_widget)
         self.stack.addWidget(self.live_widget)
         root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
         root.addWidget(self.stack)
         self.timer = QTimer(self)
         self.timer.setInterval(350)
@@ -219,32 +468,38 @@ class RealtimePage(QWidget):
     def _build_setup(self):
         w = QWidget()
         layout = QVBoxLayout(w)
-        layout.setContentsMargins(20, 20, 20, 20)
-        title = QLabel("实时流式处理")
-        title.setObjectName("HeaderTitle")
-        layout.addWidget(title)
-        layout.addWidget(QLabel(
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(14)
+        t, s = page_header("实时流式处理",
             "上传音频或录音后，系统将音频以流式方式推送到讯飞实时语音转写引擎，"
-            "文字随音频逐句实时出现；转写的同时系统会持续抽取决策与待办并写入数据库。"
-        ))
+            "文字随音频逐句实时出现；转写的同时系统会持续抽取决策与待办并写入数据库。")
+        layout.addWidget(t)
+        layout.addWidget(s)
+
+        form = QGroupBox("会议信息")
+        add_shadow(form)
+        fl = QFormLayout(form)
+        fl.setSpacing(12)
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("例如：周度产品评审会")
-        layout.addWidget(QLabel("会议标题"))
-        layout.addWidget(self.title_edit)
+        fl.addRow("会议标题", self.title_edit)
 
         self.source_combo = QComboBox()
         self.source_combo.addItems(["上传音频文件", "麦克风录音", "系统内部音频（无需麦克风）"])
         self.source_combo.currentTextChanged.connect(self._on_source_changed)
-        layout.addWidget(QLabel("音频来源"))
-        layout.addWidget(self.source_combo)
+        fl.addRow("音频来源", self.source_combo)
+        layout.addWidget(form)
 
         self.source_area = QWidget()
         self.source_area_layout = QVBoxLayout(self.source_area)
         self.source_area_layout.setContentsMargins(0, 0, 0, 0)
+        self.source_area_layout.setSpacing(10)
         layout.addWidget(self.source_area)
 
         self.start_btn = QPushButton("开始实时流式处理")
         self.start_btn.setObjectName("PrimaryBtn")
+        self.start_btn.setMinimumHeight(42)
+        self.start_btn.setIcon(std_icon(QStyle.SP_MediaPlay))
         self.start_btn.clicked.connect(self._on_start)
         layout.addWidget(self.start_btn)
         layout.addStretch(1)
@@ -252,7 +507,6 @@ class RealtimePage(QWidget):
         self._on_source_changed(self.source_combo.currentText())
 
     def _on_source_changed(self, text):
-        # 清理动态区域
         while self.source_area_layout.count():
             item = self.source_area_layout.takeAt(0)
             if item.widget():
@@ -262,6 +516,7 @@ class RealtimePage(QWidget):
             self.file_label = QLabel("尚未选择音频文件。")
             self.file_label.setObjectName("Hint")
             pick = QPushButton("选择音频文件（mp3/wav/m4a）")
+            pick.setIcon(std_icon(QStyle.SP_DirOpenIcon))
             pick.clicked.connect(self._pick_file)
             self.source_area_layout.addWidget(self.file_label)
             self.source_area_layout.addWidget(pick)
@@ -274,7 +529,7 @@ class RealtimePage(QWidget):
             else:
                 self.source_area_layout.addWidget(QLabel("选择麦克风设备"))
                 self.source_area_layout.addWidget(self.mic_combo)
-        else:  # 系统内部音频
+        else:
             self.int_combo = QComboBox()
             devices = core._list_input_audio_devices()
             loopbacks = [d for d in devices if d.get("is_loopback")]
@@ -344,7 +599,9 @@ class RealtimePage(QWidget):
     def _build_live(self):
         w = QWidget()
         layout = QVBoxLayout(w)
-        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(12)
+
         self.status_label = QLabel("")
         self.status_label.setObjectName("HeaderTitle")
         layout.addWidget(self.status_label)
@@ -352,23 +609,32 @@ class RealtimePage(QWidget):
         self.diag_label.setObjectName("Hint")
         layout.addWidget(self.diag_label)
 
+        box = QGroupBox("实时转写内容")
+        add_shadow(box)
+        bl = QVBoxLayout(box)
         self.transcript_edit = QTextEdit()
         self.transcript_edit.setReadOnly(True)
         self.transcript_edit.setMinimumHeight(260)
-        layout.addWidget(QLabel("实时转写内容"))
-        layout.addWidget(self.transcript_edit)
+        bl.addWidget(self.transcript_edit)
+        layout.addWidget(box)
 
+        box2 = QGroupBox("已抽取决策 / 任务")
+        add_shadow(box2)
+        bl2 = QVBoxLayout(box2)
         self.decisions_edit = QTextEdit()
         self.decisions_edit.setReadOnly(True)
         self.decisions_edit.setMaximumHeight(160)
-        layout.addWidget(QLabel("已抽取决策/任务"))
-        layout.addWidget(self.decisions_edit)
+        bl2.addWidget(self.decisions_edit)
+        layout.addWidget(box2)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
         self.stop_btn = QPushButton("停止录音")
         self.stop_btn.setObjectName("StopBtn")
+        self.stop_btn.setIcon(std_icon(QStyle.SP_MediaStop))
         self.stop_btn.clicked.connect(self._on_stop)
         self.new_btn = QPushButton("开始新的实时处理")
+        self.new_btn.setIcon(std_icon(QStyle.SP_BrowserReload))
         self.new_btn.clicked.connect(self._reset_to_setup)
         btn_row.addWidget(self.stop_btn)
         btn_row.addWidget(self.new_btn)
@@ -429,7 +695,6 @@ class RealtimePage(QWidget):
                 lines.append(f"[{seg['start']}-{end}] {seg['text']}")
         self.transcript_edit.setPlainText("\n".join(lines) if lines else "正在等待首个识别结果…")
 
-        # 决策/任务
         with core.SessionLocal() as db:
             decisions = db.scalars(
                 core.select(core.Decision).where(core.Decision.meeting_id == self.live_meeting_id)
@@ -463,7 +728,7 @@ class RealtimePage(QWidget):
                         b = core._INTERNAL_AUDIO_STATS["bytes"]; rms = core._INTERNAL_AUDIO_STATS["rms_max"]; fr = core._INTERNAL_AUDIO_STATS["frames"]
                     dur = b / 32000 if b else 0
                     self.diag_label.setText(f"[内部音频诊断] 已接收 {b} 字节（约 {dur:.1f} 秒）｜帧数 {fr}｜最大 RMS {rms:.1f}（<50 可能为静音）")
-                self.status_label.setText(f"🔴 正在实时识别…（转写与决策会逐句出现）")
+                self.status_label.setText("🔴 正在实时识别…（转写与决策会逐句出现）")
             else:
                 self.status_label.setText("🛑 已停止录音，正在生成最终纪要…（不再采集/识别新声音）")
         else:
@@ -499,20 +764,23 @@ class _MeetingListRow(QWidget):
 
     def __init__(self, meeting: dict, page: "MeetingListPage"):
         super().__init__(page)
+        self.setObjectName("Row")
         self.meeting_id = meeting["id"]
         self.page = page
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(10)
 
         info = QLabel(f"#{meeting['id']} · {meeting['title']}（{meeting['status']}）｜{meeting['created_at']}｜跟踪任务 {meeting['action_count']}")
+        info.setObjectName("RowText")
         info.setWordWrap(True)
         layout.addWidget(info, 1)
 
         if core.can_edit():
             del_btn = QPushButton("删除")
             del_btn.setObjectName("StopBtn")
-            del_btn.setMaximumWidth(60)
+            del_btn.setMaximumWidth(70)
+            del_btn.setIcon(std_icon(QStyle.SP_TrashIcon))
             del_btn.setToolTip("删除此会议及其转写、决策、任务和日志")
             del_btn.clicked.connect(self._confirm_delete)
             layout.addWidget(del_btn)
@@ -533,32 +801,38 @@ class MeetingListPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.main = parent
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.addWidget(QLabel("会议管理"))
-        layout.addWidget(QLabel("创建新会议（上传音频），或查看/删除历史记录。实时转写在「实时流式处理」发起。"))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 24)
+        root.setSpacing(14)
+        t, s = page_header("会议管理", "创建新会议（上传音频），或查看/删除历史记录。实时转写在「实时流式处理」发起。")
+        root.addWidget(t)
+        root.addWidget(s)
 
-        # 创建表单
         form = QGroupBox("创建会议")
+        add_shadow(form)
         fl = QFormLayout(form)
+        fl.setSpacing(12)
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("例如：供应链协同平台上线决策会")
         self.file_label = QLabel("尚未选择音频文件。")
+        self.file_label.setObjectName("Hint")
         pick = QPushButton("选择音频文件")
+        pick.setIcon(std_icon(QStyle.SP_DirOpenIcon))
         pick.clicked.connect(self._pick)
         self.file_path = None
         fl.addRow("会议标题", self.title_edit)
         fl.addRow("会议音频", self.file_label)
         fl.addRow("", pick)
         create_btn = QPushButton("创建会议")
+        create_btn.setObjectName("PrimaryBtn")
         create_btn.clicked.connect(self._create)
         fl.addRow("", create_btn)
-        layout.addWidget(form)
+        root.addWidget(form)
 
+        root.addWidget(QLabel("历史会议"))
         self.list_widget = QListWidget()
         self.list_widget.setSelectionMode(QAbstractItemView.SingleSelection)
-        layout.addWidget(QLabel("历史会议"))
-        layout.addWidget(self.list_widget)
+        root.addWidget(self.list_widget, 1)
         self.refresh()
 
     def _pick(self):
@@ -660,34 +934,47 @@ class ProcessingPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.main = parent
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.addWidget(QLabel("会议处理"))
-        layout.addWidget(QLabel("对已创建的会议重新生成纪要（准实时批量处理）。新建并实时识别请使用「实时流式处理」。"))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 24)
+        root.setSpacing(14)
+        t, s = page_header("会议处理", "对已创建的会议重新生成纪要（准实时批量处理）。新建并实时识别请使用「实时流式处理」。")
+        root.addWidget(t)
+        root.addWidget(s)
 
         self.combo = QComboBox()
-        layout.addWidget(QLabel("选择会议"))
-        layout.addWidget(self.combo)
+        root.addWidget(QLabel("选择会议"))
+        root.addWidget(self.combo)
 
         self.cfg_label = QLabel("")
         self.cfg_label.setObjectName("Hint")
-        layout.addWidget(self.cfg_label)
+        root.addWidget(self.cfg_label)
 
         self.start_btn = QPushButton("开始准实时处理")
+        self.start_btn.setObjectName("PrimaryBtn")
+        self.start_btn.setIcon(std_icon(QStyle.SP_MediaPlay))
         self.start_btn.clicked.connect(self._start)
-        layout.addWidget(self.start_btn)
+        root.addWidget(self.start_btn)
 
-        self.progress_bar = QLabel("")
-        layout.addWidget(self.progress_bar)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        root.addWidget(self.progress)
+        self.progress_label = QLabel("")
+        self.progress_label.setObjectName("Hint")
+        root.addWidget(self.progress_label)
+
+        box = QGroupBox("实时生成预览")
+        add_shadow(box)
+        bl = QVBoxLayout(box)
         self.transcript_edit = QTextEdit()
         self.transcript_edit.setReadOnly(True)
         self.transcript_edit.setMinimumHeight(220)
-        layout.addWidget(self.transcript_edit)
+        bl.addWidget(self.transcript_edit)
         self.summary_edit = QTextEdit()
         self.summary_edit.setReadOnly(True)
         self.summary_edit.setMaximumHeight(160)
-        layout.addWidget(self.summary_edit)
-
+        bl.addWidget(self.summary_edit)
+        root.addWidget(box)
         self.worker = None
 
     def refresh(self):
@@ -706,7 +993,8 @@ class ProcessingPage(QWidget):
             return
         self.transcript_edit.clear()
         self.summary_edit.clear()
-        self.progress_bar.setText("正在调用讯飞语音转写与星火大模型，请耐心等待（通常 1-5 分钟）…")
+        self.progress.setValue(0)
+        self.progress_label.setText("正在调用讯飞语音转写与星火大模型，请耐心等待（通常 1-5 分钟）…")
         self.worker = ProcessingWorker(mid)
         self.worker.progress.connect(self._on_progress)
         self.worker.finished.connect(self._on_finished)
@@ -714,16 +1002,18 @@ class ProcessingPage(QWidget):
         self.worker.start()
 
     def _on_progress(self, idx, total, transcript, summary):
-        self.progress_bar.setText(f"已处理 {idx}/{total} 个会议片段")
+        self.progress.setValue(int(idx / total * 100) if total else 0)
+        self.progress_label.setText(f"已处理 {idx}/{total} 个会议片段")
         self.transcript_edit.setPlainText(transcript)
         self.summary_edit.setPlainText(summary)
 
     def _on_finished(self):
-        self.progress_bar.setText("处理完成：纪要与决策事项已生成。可到「会议详情」进行确认和跟踪。")
+        self.progress.setValue(100)
+        self.progress_label.setText("处理完成：纪要与决策事项已生成。可到「会议详情」进行确认和跟踪。")
         self.refresh()
 
     def _on_error(self, msg):
-        self.progress_bar.setText(f"处理失败：{msg}")
+        self.progress_label.setText(f"处理失败：{msg}")
         show_error(self, f"准实时处理失败：{msg}")
 
     def activate(self):
@@ -741,18 +1031,20 @@ class DetailPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.main = parent
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.addWidget(QLabel("会议详情"))
-        layout.addWidget(QLabel("查看摘要、决策与待办，并维护负责人/截止/状态等跟踪信息（秘书可编辑）。"))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 24)
+        root.setSpacing(14)
+        t, s = page_header("会议详情", "查看摘要、决策与待办，并维护负责人/截止/状态等跟踪信息（秘书可编辑）。")
+        root.addWidget(t)
+        root.addWidget(s)
         self.combo = QComboBox()
-        layout.addWidget(QLabel("选择会议"))
-        layout.addWidget(self.combo)
+        root.addWidget(QLabel("选择会议"))
+        root.addWidget(self.combo)
         self.body = QScrollArea()
         self.body.setWidgetResizable(True)
         self.body_widget = QWidget()
         self.body.setWidget(self.body_widget)
-        layout.addWidget(self.body)
+        root.addWidget(self.body, 1)
         self.combo.currentIndexChanged.connect(self.refresh_body)
 
     def refresh(self):
@@ -768,11 +1060,11 @@ class DetailPage(QWidget):
 
     def refresh_body(self):
         mid = self.combo.currentData()
-        # 用全新的容器控件替换旧内容，避免旧控件残留
         old = self.body.takeWidget()
         self.body_widget = QWidget()
         self.body.setWidget(self.body_widget)
         layout = QVBoxLayout(self.body_widget)
+        layout.setSpacing(14)
         if old is not None:
             old.deleteLater()
         if mid is None:
@@ -788,13 +1080,14 @@ class DetailPage(QWidget):
                 .join(core.Decision, core.Decision.id == core.ActionItem.decision_id)
                 .where(core.Decision.meeting_id == mid)
             ).all()
-            # 摘要
             box = QGroupBox("管理层摘要")
+            add_shadow(box)
             bl = QVBoxLayout(box)
             bl.addWidget(QLabel(m.summary or "会议尚未完成处理。"))
             layout.addWidget(box)
-            # 决策确认
+
             box = QGroupBox("决策结论与原文依据")
+            add_shadow(box)
             bl = QVBoxLayout(box)
             for d in decisions:
                 row = QHBoxLayout()
@@ -805,16 +1098,18 @@ class DetailPage(QWidget):
                     row.addWidget(btn)
                 bl.addLayout(row)
             layout.addWidget(box)
-            # 待办
+
             box = QGroupBox("待办事项")
+            add_shadow(box)
             bl = QVBoxLayout(box)
             editable = core.can_edit()
             for a in actions:
                 bl.addWidget(self._action_widget(a, editable))
             layout.addWidget(box)
-            # 新增任务
+
             if editable:
                 add_box = QGroupBox("新增任务")
+                add_shadow(add_box)
                 fl = QFormLayout(add_box)
                 self.new_content = QLineEdit()
                 self.new_owner = QLineEdit()
@@ -836,11 +1131,13 @@ class DetailPage(QWidget):
                 fl.addRow("优先级", self.new_priority)
                 fl.addRow("风险", self.new_risk)
                 add_btn = QPushButton("新增任务")
+                add_btn.setObjectName("PrimaryBtn")
                 add_btn.clicked.connect(lambda _=False: self._add_action(mid))
                 fl.addRow("", add_btn)
                 layout.addWidget(add_box)
-            # 操作历史
+
             box = QGroupBox("操作历史")
+            add_shadow(box)
             bl = QVBoxLayout(box)
             dlogs = db.scalars(
                 core.select(core.DecisionLog)
@@ -858,21 +1155,24 @@ class DetailPage(QWidget):
             for lg in list(dlogs) + list(alogs):
                 bl.addWidget(QLabel(f"{lg.created_at.strftime('%Y-%m-%d %H:%M')} · {lg.operation}：{lg.detail}"))
             layout.addWidget(box)
-            # 导出
+
             export_btn = QPushButton("下载 Word 会议纪要")
+            export_btn.setObjectName("PrimaryBtn")
+            export_btn.setIcon(std_icon(QStyle.SP_DialogSaveButton))
             export_btn.clicked.connect(lambda _=False: self._export(mid))
             layout.addWidget(export_btn)
         layout.addStretch(1)
 
     def _action_widget(self, a, editable):
         box = QGroupBox(f"{core.effective_status(a)} · {a.content}")
+        add_shadow(box)
         layout = QVBoxLayout(box)
         if editable:
             fl = QFormLayout()
             content = QLineEdit(a.content)
             owner = QLineEdit(a.owner)
             dept = QLineEdit(a.department)
-            deadline = QDateEdit(QDate.fromPython(a.deadline or date.today()))
+            deadline = QDateEdit(py_to_qdate(a.deadline or date.today()))
             status_c = QComboBox()
             status_c.addItems([s for s in core.STATUSES if s != "已逾期"])
             status_c.setCurrentText(a.status if a.status in ["待确认", "进行中", "已完成"] else "进行中")
@@ -892,7 +1192,7 @@ class DetailPage(QWidget):
             impact.setRange(0, 100000000)
             impact.setSingleStep(10000)
             impact.setValue(int(a.impact_amount or 0))
-            next_report = QDateEdit(QDate.fromPython(a.next_report_at or (a.deadline or date.today())))
+            next_report = QDateEdit(py_to_qdate(a.next_report_at or (a.deadline or date.today())))
             fl.addRow("内容", content)
             fl.addRow("负责人", owner)
             fl.addRow("部门", dept)
@@ -906,6 +1206,7 @@ class DetailPage(QWidget):
             fl.addRow("下次汇报", next_report)
             layout.addLayout(fl)
             save = QPushButton("保存修改")
+            save.setObjectName("PrimaryBtn")
             save.clicked.connect(lambda _=False: self._save_action(
                 a.id, content.text(), owner.text(), dept.text(), deadline.date().toPython(),
                 status_c.currentText(), category.currentText(), priority.currentText(),
@@ -913,6 +1214,7 @@ class DetailPage(QWidget):
             layout.addWidget(save)
             delete = QPushButton("删除此任务")
             delete.setObjectName("StopBtn")
+            delete.setIcon(std_icon(QStyle.SP_TrashIcon))
             delete.clicked.connect(lambda _=False: self._delete_action(a.id))
             layout.addWidget(delete)
         else:
@@ -1023,30 +1325,63 @@ class DashboardPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.main = parent
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.addWidget(QLabel("决策追踪看板"))
-        layout.addWidget(QLabel("已逾期由系统根据截止日期自动计算；其他状态由人工确认与维护。"))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 24)
+        root.setSpacing(14)
+        t, s = page_header("决策追踪看板", "已逾期由系统根据截止日期自动计算；其他状态由人工确认与维护。")
+        root.addWidget(t)
+        root.addWidget(s)
 
-        self.overview = QHBoxLayout()
-        layout.addLayout(self.overview)
+        # 概览指标（横向滚动，窄屏可滑动）
+        self.overview_scroll = QScrollArea()
+        self.overview_scroll.setWidgetResizable(True)
+        self.overview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.overview_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.overview_inner = QWidget()
+        self.overview = QHBoxLayout(self.overview_inner)
+        self.overview.setContentsMargins(0, 0, 0, 0)
+        self.overview.setSpacing(14)
+        self.overview_scroll.setWidget(self.overview_inner)
+        root.addWidget(self.overview_scroll, 0)
+
         self.warn_label = QLabel("")
-        layout.addWidget(self.warn_label)
+        self.warn_label.setObjectName("Hint")
+        self.warn_label.setWordWrap(True)
+        root.addWidget(self.warn_label)
 
+        # 趋势图
         self.chart_area = QHBoxLayout()
-        layout.addLayout(self.chart_area)
+        self.chart_area.setSpacing(14)
+        root.addLayout(self.chart_area)
 
-        self.status_area = QHBoxLayout()
-        layout.addLayout(self.status_area)
-        layout.addStretch(1)
+        # 状态分组（横向滚动）
+        self.status_scroll = QScrollArea()
+        self.status_scroll.setWidgetResizable(True)
+        self.status_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.status_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.status_inner = QWidget()
+        self.status_area = QHBoxLayout(self.status_inner)
+        self.status_area.setContentsMargins(0, 0, 0, 0)
+        self.status_area.setSpacing(14)
+        self.status_scroll.setWidget(self.status_inner)
+        root.addWidget(self.status_scroll, 1)
 
-    def _metric_box(self, title, value):
-        box = QGroupBox(title)
-        bl = QVBoxLayout(box)
-        lab = QLabel(str(value))
-        lab.setStyleSheet("font-size: 22px; font-weight: bold; color: #1f6feb;")
-        bl.addWidget(lab)
-        return box
+    def _metric_box(self, title, value, icon_sp=None) -> HoverCard:
+        card = HoverCard()
+        card.setMinimumWidth(150)
+        ly = QVBoxLayout(card)
+        ly.setSpacing(6)
+        if icon_sp is not None:
+            ic = QLabel()
+            ic.setPixmap(std_icon(icon_sp).pixmap(22, 22))
+            ly.addWidget(ic)
+        title_lab = QLabel(title)
+        title_lab.setObjectName("MetricTitle")
+        val_lab = QLabel(str(value))
+        val_lab.setObjectName("MetricValue")
+        ly.addWidget(title_lab)
+        ly.addWidget(val_lab)
+        return card
 
     def refresh(self):
         # 概览
@@ -1070,10 +1405,10 @@ class DashboardPage(QWidget):
         high_risk = [a for a in actions if a.risk_level == "高" and core.effective_status(a) != "已完成"]
         total_impact = sum(a.impact_amount or 0 for a in actions)
         confirmed = sum(1 for d in decisions if d.confirmed)
-        self.overview.addWidget(self._metric_box("已确认决策", f"{confirmed}/{len(decisions)}"))
-        self.overview.addWidget(self._metric_box("未完成高优任务", len(high_priority)))
-        self.overview.addWidget(self._metric_box("未关闭高风险事项", len(high_risk)))
-        self.overview.addWidget(self._metric_box("关联金额", core.format_amount(total_impact) if total_impact else "未填写"))
+        self.overview.addWidget(self._metric_box("已确认决策", f"{confirmed}/{len(decisions)}", QStyle.SP_DialogApplyButton))
+        self.overview.addWidget(self._metric_box("未完成高优任务", len(high_priority), QStyle.SP_ArrowUp))
+        self.overview.addWidget(self._metric_box("未关闭高风险事项", len(high_risk), QStyle.SP_MessageBoxWarning))
+        self.overview.addWidget(self._metric_box("关联金额", core.format_amount(total_impact) if total_impact else "未填写", QStyle.SP_DialogSaveButton))
 
         # 预警
         today = date.today()
@@ -1082,10 +1417,10 @@ class DashboardPage(QWidget):
                     and (a.deadline - today).days <= 3 and core.effective_status(a) != "已完成"]
         warns = []
         if overdue:
-            warns.append(("error", f"⚠️ 逾期事项（{len(overdue)} 项）：" + "；".join(dict.fromkeys(a.content for a in overdue))))
+            warns.append(f"⚠️ 逾期事项（{len(overdue)} 项）：" + "；".join(dict.fromkeys(a.content for a in overdue)))
         if upcoming:
-            warns.append(("warn", f"⏰ 即将到期（3 天内，{len(upcoming)} 项）：" + "；".join(dict.fromkeys(a.content for a in upcoming))))
-        self.warn_label.setText("\n".join(w[1] for w in warns))
+            warns.append(f"⏰ 即将到期（3 天内，{len(upcoming)} 项）：" + "；".join(dict.fromkeys(a.content for a in upcoming)))
+        self.warn_label.setText("\n".join(warns))
 
         # 趋势图
         while self.chart_area.count():
@@ -1093,7 +1428,6 @@ class DashboardPage(QWidget):
             if item.widget():
                 item.widget().deleteLater()
         try:
-            from collections import defaultdict
             day_total, day_done = defaultdict(int), defaultdict(int)
             for a in actions:
                 d = a.updated_at.date().isoformat()
@@ -1132,7 +1466,12 @@ class DashboardPage(QWidget):
                 chart.setTitle("决策落地趋势")
                 view = QChartView(chart)
                 view.setMinimumHeight(220)
-                self.chart_area.addWidget(view)
+                card = HoverCard()
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(8, 8, 8, 8)
+                cl.addWidget(view)
+                card.setMinimumHeight(240)
+                self.chart_area.addWidget(card)
         except Exception as e:
             self.chart_area.addWidget(QLabel(f"趋势图不可用：{e}"))
 
@@ -1143,6 +1482,8 @@ class DashboardPage(QWidget):
                 item.widget().deleteLater()
         for status in core.STATUSES:
             box = QGroupBox(status)
+            add_shadow(box)
+            box.setMinimumWidth(220)
             bl = QVBoxLayout(box)
             bl.addWidget(QLabel(str(len(buckets[status]))))
             for a in buckets[status]:
@@ -1152,6 +1493,7 @@ class DashboardPage(QWidget):
                 if core.can_edit():
                     btn = QPushButton("删除此任务")
                     btn.setObjectName("StopBtn")
+                    btn.setIcon(std_icon(QStyle.SP_TrashIcon))
                     btn.clicked.connect(lambda _=False, aid=a.id: self._delete(aid))
                     bl.addWidget(btn)
             self.status_area.addWidget(box)
@@ -1178,17 +1520,18 @@ class DashboardPage(QWidget):
 
 class MainWindow(QMainWindow):
     PAGES = [
-        ("实时流式处理", RealtimePage),
-        ("会议管理", MeetingListPage),
-        ("会议处理", ProcessingPage),
-        ("会议详情", DetailPage),
-        ("决策追踪看板", DashboardPage),
+        ("实时流式处理", RealtimePage, QStyle.SP_MediaPlay),
+        ("会议管理", MeetingListPage, QStyle.SP_FileDialogListView),
+        ("会议处理", ProcessingPage, QStyle.SP_BrowserReload),
+        ("会议详情", DetailPage, QStyle.SP_FileDialogDetailedView),
+        ("决策追踪看板", DashboardPage, QStyle.SP_MessageBoxInformation),
     ]
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("会议纪要管家")
-        self.resize(1100, 760)
+        self.resize(1180, 780)
+        self.setMinimumSize(960, 640)
         core.init_db()
 
         menubar = self.menuBar()
@@ -1201,30 +1544,64 @@ class MainWindow(QMainWindow):
         file_menu.addAction(quit_act)
 
         settings_menu = menubar.addMenu("设置")
-        cfg_act = QAction("讯飞开放平台配置", self)
+        cfg_act = QAction("⚙ 讯飞开放平台配置", self)
         cfg_act.triggered.connect(lambda: SettingsDialog(self).exec())
         settings_menu.addAction(cfg_act)
 
         help_menu = menubar.addMenu("帮助")
-        about_act = QAction("关于", self)
+        about_act = QAction("ℹ 关于", self)
         about_act.triggered.connect(lambda: AboutDialog(self).exec())
         help_menu.addAction(about_act)
 
-        # 侧边栏 + 主区
         central = QWidget()
         self.setCentralWidget(central)
         root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # 侧边栏（品牌 + 导航 + 用户）
+        sidebar = QWidget()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(220)
+        self.sidebar = sidebar
+        sly = QVBoxLayout(sidebar)
+        sly.setContentsMargins(0, 0, 0, 0)
+        sly.setSpacing(0)
+
+        brand = QWidget()
+        brand.setStyleSheet(f"background:{COLOR['sidebar']};")
+        bly = QVBoxLayout(brand)
+        bly.setContentsMargins(20, 22, 20, 18)
+        btitle = QLabel("会议纪要管家")
+        btitle.setObjectName("Brand")
+        bsub = QLabel("实时流数据 · 决策追踪")
+        bsub.setObjectName("BrandSub")
+        bly.addWidget(btitle)
+        bly.addWidget(bsub)
+        sly.addWidget(brand)
 
         self.nav = QListWidget()
-        self.nav.setFixedWidth(180)
-        for name, _ in self.PAGES:
-            self.nav.addItem(QListWidgetItem(name))
+        self.nav.setObjectName("Nav")
+        self.nav.setIconSize(QSize(20, 20))
+        for name, _, icon_sp in self.PAGES:
+            item = QListWidgetItem(std_icon(icon_sp), name)
+            self.nav.addItem(item)
         self.nav.currentRowChanged.connect(self._switch)
-        root.addWidget(self.nav)
+        sly.addWidget(self.nav, 1)
+
+        user = core.current_user() or {}
+        role_text = {"exec": "高管（只读）", "sec": "秘书（可编辑）"}.get(user.get("role"), "")
+        self.user_label = QLabel(f"当前用户：{user.get('username', '未登录')}\n{role_text}")
+        self.user_label.setObjectName("UserChip")
+        self.user_label.setStyleSheet("padding:14px 20px;background:#0b1220;")
+        self.user_label.setWordWrap(True)
+        sly.addWidget(self.user_label)
+
+        root.addWidget(sidebar)
 
         self.stack = QStackedWidget()
         self.pages = []
-        for _, cls in self.PAGES:
+        for _, cls, _ in self.PAGES:
             page = cls(self)
             self.pages.append(page)
             self.stack.addWidget(page)
@@ -1236,13 +1613,13 @@ class MainWindow(QMainWindow):
 
     def _switch(self, idx):
         if 0 <= idx < len(self.pages):
-            # 离开旧页面
             if hasattr(self.stack.currentWidget(), "deactivate"):
                 self.stack.currentWidget().deactivate()
             self.stack.setCurrentIndex(idx)
             page = self.pages[idx]
             if hasattr(page, "activate"):
                 page.activate()
+            fade_in(page)
 
     def _logout(self):
         core.logout_user()
@@ -1262,13 +1639,11 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setStyleSheet(STYLESHEET)
-    # 登录循环
     while True:
         dlg = LoginDialog()
         if dlg.exec() == QDialog.Accepted:
             break
         else:
-            # 关闭登录框则退出
             return
     window = MainWindow()
     window.show()
