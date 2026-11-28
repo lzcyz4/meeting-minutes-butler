@@ -1,0 +1,75 @@
+# 会议纪要管家 — 本地（离线）推理依赖
+# 安装：pip install -r requirements-local.txt
+#
+# ⚠️ 国内网络提示：默认 PyPI 源下载 CTranslate2 / CUDA 运行时较慢，
+#    建议加国内镜像（实测清华源可从 30+ 分钟降到 2–3 分钟）：
+#      pip install -r requirements-local.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+#
+# 说明：这些依赖体积较大（CTranslate2 运行时 + 模型权重），因此从
+# requirements.txt 中独立出来，保证「只用云端」的用户无需安装。
+#
+# 硬件建议（实测基线：RTX 3050 Laptop 4GB / Ryzen 5000 系 16 线程 / 16GB 内存）
+#   * 本地大模型：qwen2.5:3b-instruct（Q4 量化，显存占用 ≈ 2.5GB，可流畅运行）
+#                 7B 模型在 4GB 显存下会溢出到共享内存，速度显著下降，不建议。
+#   * 本地识别：faster-whisper small + int8（显存 ≈ 1GB，实时因子约 0.3–0.5）
+
+# --- 本地语音识别（CTranslate2 后端，无需 torch 也能跑 CPU）---
+faster-whisper>=1.0,<2
+
+# av 19.x 改了 ffmpeg 绑定 API，与 faster-whisper 1.2.x 不兼容
+# （报错：open() got an unexpected keyword argument 'metadata_errors'），故锁到 15 以下。
+# ⚠️ Python 3.13 注意：官方未提供 av 14.x 的预编译 wheel，pip 会尝试源码编译并失败；
+#    请显式安装最早支持 3.13 的版本：pip install "av==13.1.0"
+# Python 3.10 / 3.11 用户可直接用 av>=12,<15，会自动选择匹配的预编译包。
+av>=12,<15
+
+# --- 运行前必读：HuggingFace 模型下载的两个坑（代码已自动处理，此处备案）---
+# 1) 国内直连 huggingface.co 常报 CERTIFICATE_VERIFY_FAILED
+#    → services/local.py 会自动设置 HF_ENDPOINT=https://hf-mirror.com
+# 2) Windows 未开启开发者模式时，huggingface_hub 创建软链接会**静默失败**，
+#    导致 snapshots/model.bin 变成 0 字节，加载时报 "model.bin is incomplete"
+#    → services/local.py 会自动设置 HF_HUB_DISABLE_SYMLINKS=1
+# 如仍需手动干预，可在 PowerShell 中设置：
+#   $env:HF_ENDPOINT="https://hf-mirror.com"
+#   $env:HF_HUB_DISABLE_SYMLINKS="1"
+
+# --- 可选：预训练说话人嵌入（CAM++，用于说话人分离的精度升级）---
+# 不装也能跑：diarization 默认用内置 26 维统计池化嵌入（纯 numpy）。
+# 装上后可用 `DiarizationConfig(use_pretrained_embedding=True)`，
+# 并需下载 27 MB 模型：python -m meeting_butler.diarization.pretrained --download
+# 实测（AliMeeting 远场 3 场 ×600s）：统计池化+在线聚类 DER 53.33% → CAM+++离线凝聚聚类 31.49%
+# ⚠️ Python 3.13 若 pip 报 "no matching distribution"，可直接下载 cp313-win_amd64 的 wheel
+#    再用 `pip install 本地文件.whl --no-deps --no-index` 安装（详见 MEMORY.md）。
+onnxruntime>=1.20,<2
+kaldi-native-fbank>=1.20,<2
+
+# --- 可选：GPU 加速与显存检测 ---
+# 若使用 NVIDIA GPU，安装带 CUDA 的 torch 以启用 CUDA 检测与加速：
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+# 若只跑 CPU，无需安装 torch；faster-whisper 会自动使用 CTranslate2 的 CPU 后端。
+
+# ===========================================================================
+# 可选：funasr 真流式识别引擎（LOCAL_ASR_ENGINE=funasr）
+# ===========================================================================
+# 主链路默认引擎为 faster-whisper（伪流式）；设为 funasr 后改用
+# Paraformer 真流式（实测 RTF 2.06 → 0.37，首条 final 11.2 s → 1.0 s）。
+# 批量转写（会议处理页）：默认贪心解码 LOCAL_ASR_BEAM_SIZE=1（实测 RTF≈0.2，164 s 音频 35.7 s）；
+# 追求精度可设 LOCAL_ASR_BEAM_SIZE=5（RTF≈0.38）。音频解码走 miniaudio，不需要 ffmpeg/av。
+# 模型目录：data/models/paraformer-zh-streaming（约 848 MB，已 gitignore）。
+# 下载（走 hf-mirror，实测 ~7 MB/s）：
+#   python -m pip install funasr --no-deps -i https://mirrors.aliyun.com/pypi/simple/
+#   # 再从 hf-mirror.com/funasr/paraformer-zh-streaming 取 model.pt/config.yaml 等文件
+#
+# ⚠️ funasr 声明了但**本地推理并非必需**的依赖（2026-11-15 为省空间已卸载）：
+#   transformers / modelscope / jieba —— 源码中均为「函数内惰性导入」，卸载后
+#   本地模型目录推理实测输出一致、318 项测试全绿。只有以下场景才需要装回：
+#     * 用模型名（而非本地目录）让 funasr 自动下载 → 需要 modelscope
+#     * 换用 SenseVoice / LLM 类 funasr 模型 → 需要 transformers
+#   重装命令：
+#     pip install transformers modelscope jieba -i https://mirrors.aliyun.com/pypi/simple/
+#   注意：卸载后 `pip check` 会报告 funasr 缺依赖，属预期。
+#
+# ⚠️ pip 源实测（本机 2026-11-08）：清华源对 pip **不可用**（报 "no versions"，
+#    但 requests 能取到索引页）；阿里云 / 中科大 / 华为 / 腾讯镜像正常。
+#    上面开头提到的清华源如失败，改用：-i https://mirrors.aliyun.com/pypi/simple/
+

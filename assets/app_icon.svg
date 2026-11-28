@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="brandBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="0.55" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#1e3a8a"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 底板：圆角方块 + 品牌蓝渐变 -->
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="url(#brandBg)"/>
+
+  <!-- 拾音托架（麦克风下方的 U 形） -->
+  <path d="M 72 114 A 56 56 0 0 0 184 114" fill="none" stroke="#ffffff"
+        stroke-width="18" stroke-linecap="round"/>
+  <!-- 麦克风主体 -->
+  <rect x="99" y="42" width="58" height="110" rx="29" fill="#ffffff"/>
+  <!-- 立杆与底座 -->
+  <rect x="118" y="172" width="20" height="22" rx="10" fill="#ffffff"/>
+  <rect x="88" y="198" width="80" height="16" rx="8" fill="#ffffff"/>
+</svg>

@@ -27,8 +27,35 @@ ffmpeg_*.txt
 .workbuddy/
 .agents/
 
+# 重构前快照（内含旧版 meeting_butler，会与现包产生收集冲突，不入库）
+_refactor_backup/
+_backup/
+
 # IDE / 系统
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+
+# 个人与学术材料：简历 / 开题报告 / 答辩材料 / 论文，不进公开仓库
+thesis/
+_resume_pages/
+resume_project.md
+*.docx
+*.pptx
+
+# 内部方案与过程文档（工作笔记，不属于代码仓库内容）
+本地化迁移方案.md
+本地部署实现说明.md
+混合架构方案.md
+重构说明-v2.0.md
+
+# 测试与工具缓存
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 评测产物（脚本可重跑生成，不重复入库；其中人工标注页含真实会议原文）
+evaluation/annotation_review.html
+evaluation/last_*.json
+evaluation/public_der_*.json
