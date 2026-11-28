@@ -1,10 +1,10 @@
-# 评估说明（论文「实验与评估」章节用）
+# 评估说明（量化指标与对比实验）
 
-本目录提供量化系统效果的指标工具与对比实验脚本，供毕业设计实验章节使用。
+本目录提供量化系统效果的指标工具与对比实验脚本，用于验证各模块的实际表现。
 
 | 文件 | 用途 |
 |------|------|
-| `extraction_comparison.py` | **决策要素抽取质量对比实验**（规则 vs BIO 模型），对应研究内容 4 |
+| `extraction_comparison.py` | **决策要素抽取质量对比实验**（规则 vs BIO 模型） |
 | `similarity_comparison.py` | **决议相似匹配对照实验**（整句/任务核心 × 词袋 Jaccard/TF-IDF 向量），实验矩阵 E4，见 §4 |
 | `similarity_gold.json` | 该实验的**落盘金标集**（150 对，构造规则与随机种子固化，可逐字段复现） |
 | `diarization_public_eval.py` | **公开语料说话人分离 DER 实测**（AliMeeting 测试集 + 官方 RTTM），见 §6 |
@@ -17,8 +17,7 @@
 
 ## 1. 决策要素抽取质量对比（`extraction_comparison.py`）
 
-对应开题报告「三、研究内容 4．系统集成与对比测试」——实测决策要素抽取的
-**精确率、召回率和 F1 值**；以及「四、研究方法 1．实验对比分析法」对同一指标的复述。
+实测决策要素抽取的**精确率、召回率和 F1 值**，并给出规则与模型两条路径的横向对比。
 
 ```bash
 # 完整实验：规则 vs BIO，两个测试条件（约 2 分钟）
@@ -113,8 +112,7 @@ python evaluation/benchmark.py --text-file my_meeting.txt    # 指定语料
 
 ## 4. 决议相似匹配对照（`similarity_comparison.py`）
 
-对应开题报告「三、研究内容 4．系统集成与对比测试」与研究内容 3 的「相似议题提示」，
-回答的问题是：跨会议追踪的相似匹配**该比什么、该怎么比**。
+回答的问题是：跨会议追踪的相似匹配**该比什么、该怎么比**，以及不同比较口径之间的实际差距。
 
 ```bash
 # 重新生成金标集（确定性：同版本 + 同种子必然产出相同样本）
@@ -159,8 +157,7 @@ python evaluation/similarity_comparison.py --core rule
 
 ## 5. 端到端流式转写时延（`latency_measurement.py`）
 
-对应开题报告「研究内容 1」的「目标延迟 1–2 秒（以实测为准）」与「研究内容 4」的
-「实测流式转写的时延」。`metrics.py` 测的是纪要生成环节（自述「不含网络 ASR」），
+验证端到端流式转写是否落在 1–2 秒的目标区间。`metrics.py` 测的是纪要生成环节（自述「不含网络 ASR」），
 本脚本走**真实 WebSocket 链路**。
 
 ```bash
@@ -200,7 +197,7 @@ python evaluation/latency_measurement.py --audio data/uploads/rt_756fc196f0.wav
 
 ## 6. 公开语料说话人分离 DER（`diarization_public_eval.py`）
 
-对应「研究内容 1」的说话人分离与「研究内容 4」的对比测试。此前的 DER 只在自建的
+此前的 DER 只在自建的
 源-滤波器仿真语料上测得，本脚本改用**真实会议录音 + 官方 RTTM 参考标注**复测。
 
 ```bash
@@ -297,7 +294,7 @@ python evaluation/diarization_public_eval.py --limit 3 --max-seconds 600 \
 
 ### 7. 跨会议追踪「命中情况」实测（2026-11-17 新增）
 
-开题报告「研究内容 4」要求实测**跨会议追踪的命中情况**。`tracking_hit_eval.py` 用**构造的关联会议
+这里实测**跨会议追踪的命中情况**。`tracking_hit_eval.py` 用**构造的关联会议
 评测集**验证 `tracking.build_review_report` 的回顾机制：上一次会议写入 4–6 条待办（覆盖已完成 /
 进行中 / 已逾期 / 待确认），本次会议生成回顾，按 `(owner, task)` 与金标未闭环待办比对。
 
