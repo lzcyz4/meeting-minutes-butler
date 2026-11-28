@@ -341,6 +341,7 @@ codex-list/
 ├── meeting_butler/diarization/    # ★ 说话人分离（VAD + 声学嵌入 + 在线聚类 + DER 评测）
 ├── desktop_app.py                 # PySide6 桌面 GUI（窗口、页面、交互）
 ├── assets/                        # 应用图标（app_icon.svg/png/ico）与 6 个导航矢量图标
+├── docs/ui-preview/               # 界面截图（README 预览图，离屏渲染生成）
 ├── scripts/build_app_icon.py      # 由 SVG 生成多尺寸 PNG/ICO（改图标只需改 SVG 后重跑）
 ├── meeting_core.py                # 兼容门面：重导出 meeting_butler（旧调用方无需改动）
 ├── app.py                         # 兼容 shim：重导出 meeting_core（测试沿用）
@@ -349,7 +350,7 @@ codex-list/
 ├── evaluation/extraction_comparison.py  # ★ 评估：规则 vs BIO 抽取质量对比（2×2）
 ├── evaluation/db_index_benchmark.py     # ★ 评估：数据层索引有效性（无索引 vs 有索引）
 ├── tests/test_core.py             # 单元测试（37 项：四层核心逻辑）
-├── tests/test_hybrid.py           # ★ 混合架构测试（60 项：合规/网关/本地/工厂/配置持久化）
+├── tests/test_hybrid.py           # ★ 混合架构测试（62 项：合规/网关/本地/工厂/配置持久化）
 ├── tests/test_tracking.py         # ★ 跨会议追踪与决策知识库测试（49 项）
 ├── tests/test_annotation.py       # ★ BIO 标注与抽取模型测试（34 项）
 ├── tests/test_diarization.py      # ★ 说话人分离测试（43 项）
@@ -372,6 +373,11 @@ codex-list/
 > 改图标只改 `assets/app_icon.svg`，再运行 `scripts/build_app_icon.py` 重新生成
 > `app_icon.png`（界面用）与 `app_icon.ico`（多尺寸，任务栏/后续打包用）。
 > Windows 下启动时设置 AppUserModelID，否则任务栏会显示 `python.exe` 的图标并把窗口并进 Python 组。
+
+> **仓库不包含**：`.env`（真实密钥）、`data/`（SQLite 库 / 上传音频 / 模型权重，其中 Paraformer 约 848 MB、
+> CAM++ 约 27 MB）、个人材料与评测产物。首次启动会自动建库并写入演示会议；本地识别模型可按 §4.2 自行下载放置
+> （未放模型时自动回退 faster-whisper 或云端链路）。
+> 提交前自检：`git status` 中不应出现 `.env`、`data/`、`*.docx`、`thesis/`。
 
 ---
 
