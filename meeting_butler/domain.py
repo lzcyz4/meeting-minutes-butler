@@ -3,7 +3,7 @@
 定义四层数据模型的 ORM 映射：``Meeting → TranscriptSegment → Decision → ActionItem``，
 并附审计日志表。任一待办均可沿 ``ActionItem.decision_id → Decision.meeting_id``
 回溯到来源会议，再经 ``Decision.source_segment_id`` 定位到原始转写片段与说话人，
-满足开题报告「结论可溯源」的审计要求。
+满足「结论可溯源」的审计要求。
 
 同时定义跨层传输的不可变数据契约 ``SegmentPayload`` / ``DecisionPayload``，
 供服务层与管线层解耦使用。

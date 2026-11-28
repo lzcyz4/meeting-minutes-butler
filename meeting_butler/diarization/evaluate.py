@@ -1,7 +1,6 @@
 """流式处理层 — 说话人分离评测（DER 与说话人纯度）。
 
-对应开题报告「研究内容（4）系统集成与对比测试」与「研究方法（3）」中
-「以精确率、召回率与 F1 值评价效果」的思路——抽取用 P/R/F1，说话人分离
+与抽取评测的「以精确率、召回率与 F1 值评价效果」思路一致：抽取用 P/R/F1，说话人分离
 则用国际通用的 **DER（Diarization Error Rate，说话人日志错误率）**。
 
 DER 的定义（时间口径）：
@@ -95,7 +94,7 @@ def linear_sum_assignment(cost: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     实现为最短增广路形式的匈牙利算法（Kuhn–Munkres），复杂度 ``O(n²m)``。
     自行实现而非引入 scipy：本项目的说话人数量在 10 以内，规模极小；
     与之相对，多引入一个科学计算依赖只为这一处调用并不划算，而算法本身
-    只有几十行、行为完全确定，更适合在论文中说明与实证。
+    只有几十行、行为完全确定，更适合在报告中说明与实证。
     """
     cost_matrix = np.asarray(cost, dtype=np.float64)
     if cost_matrix.ndim != 2:

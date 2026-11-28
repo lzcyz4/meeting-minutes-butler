@@ -242,7 +242,7 @@ def _has_chinese(cfg: dict[str, str]) -> bool:
 def build_services() -> tuple[SpeechService, object]:
     """按当前配置构造 ``(批量识别服务, 抽取服务)``。
 
-    这是开题报告所说的 "provider 分支点"，也是混合架构（本地/云端）切换的
+    这里是 "provider 分支点"，也是混合架构（本地/云端）切换的
     统一入口：上层管线只依赖 ``SpeechService`` / ``IntelligenceService`` 契约，
     因此切换部署形态无需改动任何业务代码。
     """

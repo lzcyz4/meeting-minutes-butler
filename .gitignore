@@ -37,7 +37,7 @@ _backup/
 .DS_Store
 Thumbs.db
 
-# 个人与学术材料：简历 / 开题报告 / 答辩材料 / 论文，不进公开仓库
+# 个人材料：简历 / 学术文档等，不进公开仓库
 thesis/
 _resume_pages/
 resume_project.md

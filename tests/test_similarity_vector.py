@@ -1,6 +1,5 @@
 """决议相似匹配 — 向量检索（TF-IDF 空间模型）与金标对照实验的测试。
 
-对应开题报告「三、研究内容 4．系统集成与对比测试」与「三、研究内容 3．跨会议追踪」。
 本文件全部测试**不依赖 torch**（任务核心走 ``core_mode="rule"`` 或纯函数），
 也不写任何文件，因此在离线与干净环境下均可运行。
 
@@ -184,7 +183,7 @@ def test_vector_method_respects_explicit_threshold(db):
 # ---------------------------------------------------------------------------
 
 def test_gold_set_is_persisted_with_expected_shape():
-    assert GOLD_PATH.exists(), "金标集必须落盘，否则论文里的指标不可复现"
+    assert GOLD_PATH.exists(), "金标集必须落盘，否则报告里的指标不可复现"
     gold = load_gold()
     stats = gold["statistics"]
     assert stats["total"] == 150

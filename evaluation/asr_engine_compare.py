@@ -1,7 +1,7 @@
 """评估工具 — 本地实时 ASR 引擎 A/B：whisper（VAD 分段伪流式） vs funasr（真流式）。
 
 同一段音频跑两条链路，输出首字延迟、实时因子（RTF）、分片数与转写文本，
-用于答辩/论文里说明「换真流式引擎」的收益。
+用于演示/报告中说明「换真流式引擎」的收益。
 
 用法：
     python evaluation/asr_engine_compare.py data/uploads/demo_5min_meeting.wav --seconds 60

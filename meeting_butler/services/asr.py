@@ -1,6 +1,6 @@
 """流式处理层 — 语音识别服务（批量长语音 + 实时流式）。
 
-对应开题报告「接入层 / 流式处理层」：
+属于接入层 / 流式处理层：
 
 * ``XunfeiSpeechService``：讯飞长语音转写 HTTP API（batch），用于离线批处理；
 * ``XunfeiRealtimeSpeechService``：讯飞实时语音转写 WebSocket API（RTASR），

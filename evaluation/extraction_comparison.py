@@ -1,10 +1,6 @@
-"""会议纪要管家 — 决策要素抽取质量对比实验（毕业设计「实验与评估」章节用）。
+"""会议纪要管家 — 决策要素抽取质量对比实验（评估用）。
 
-对应开题报告「三、研究内容 4．系统集成与对比测试」：
-
-    实测流式转写的时延与**决策要素抽取的精确率、召回率和 F1 值**。
-
-以及「四、研究方法 1．实验对比分析法」对同一指标的复述。
+本实验实测**决策要素抽取的精确率、召回率和 F1 值**，给出可复现的对照口径。
 
 对比的两条路径
 --------------
@@ -67,7 +63,7 @@
     # 仅跑规则基线（无 torch 环境也能跑，验证语料与指标链路）
     python evaluation/extraction_comparison.py --rule-only
 
-    # 落盘 JSON 供论文引用
+    # 落盘 JSON 供报告引用
     python evaluation/extraction_comparison.py --json evaluation/last_comparison.json
 """
 from __future__ import annotations
@@ -552,7 +548,7 @@ def print_regime_table(regime: Regime, results: list[ConditionResult]) -> None:
 
 
 def print_conclusion(results: list[ConditionResult]) -> None:
-    print_header("结论要点（可直接用于论文「实验与评估」章节）")
+    print_header("结论要点（可直接用于评估报告与汇报）")
     by_key = {(r.regime_key, r.condition): r for r in results}
 
     for regime_key, regime_label in (("in_domain", "同分布"), ("oov", "未登录槽位")):
@@ -637,7 +633,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed, pool_seed=args.pool_seed, test_seed=args.test_seed,
     )
 
-    print_header("决策要素抽取质量对比实验（开题报告 研究内容 4 / 研究方法 1）")
+    print_header("决策要素抽取质量对比实验（规则 vs BIO，两种测试条件）")
     print("  对比路径：规则抽取（关键词 + 正则 + 黑名单） vs BIO 序列标注模型（字符级 BiLSTM-CRF）")
     print("  指标口径：逐实例严格匹配的精确率 / 召回率 / F1；TIME 走归一化日期口径")
     stats = corpus_statistics(regimes[0].train)

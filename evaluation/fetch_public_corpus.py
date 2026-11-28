@@ -88,7 +88,7 @@ def main() -> int:
         "# 公开语料子集（AliMeeting 测试集）\n\n"
         f"- 来源：Hugging Face 镜像 `{REPO}`（AliMeeting / M2MeT 挑战赛测试集）\n"
         "- 内容：`audio/` 远场 8 通道 16 kHz 录音（每场约 470 MB）+ `rttm/` 官方说话人参考标注\n"
-        "- 用途：在**真实会议音频**上实测说话人分离 DER（对应开题报告研究内容 1/4）\n"
+        "- 用途：在**真实会议音频**上实测说话人分离 DER\n"
         "- 评测口径：本项目为单通道链路，故取 8 通道中的**第 0 通道**（单远端麦克风设定）\n"
         "- 本目录已被 .gitignore 忽略（`data/`），不入版本库；\n"
         "  重新获取：`python evaluation/fetch_public_corpus.py --count 3`\n",

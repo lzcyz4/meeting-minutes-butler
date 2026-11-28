@@ -1,6 +1,6 @@
 """会议纪要管家 — 面向企业高管的实时流数据与决策追踪系统。
 
-系统按开题报告的四层架构组织：
+系统按四层架构组织：
 
 | 分层 | 模块 | 职责 |
 |------|------|------|
@@ -15,11 +15,11 @@
 主线与可选增强
 --------------
 
-开题报告确认的**主线**是「实时流式 + 实体抽取 + 跨会议追踪」，对应
+项目的**主线**是「实时流式 + 实体抽取 + 跨会议追踪」，对应
 ``annotation``（BIO 抽取）+ ``pipeline``（实时流式）+ ``tracking``（跨会议追踪）。
 
 ``gateway`` / ``compliance`` / ``services.local`` 三个模块属于**可选增强**
-（端云调度、敏感信息脱敏、本地私有化部署），开题报告明确将其定位为
+（端云调度、敏感信息脱敏、本地私有化部署），定位为
 「高敏感场景下的可选增强，不作为核心功能目标」。它们保持可运行，
 但**不在主链路的必经路径上**：BIO 模型就绪时抽取直接由模型完成，
 不经过网关；模型缺失时网关作为兜底接管。
@@ -169,7 +169,7 @@ from .services import (
     strip_code_fence,
 )
 
-# 抽取与知识层 — BIO 序列标注（开题报告主线：研究内容 2）
+# 抽取与知识层 — BIO 序列标注（主线模块）
 # 注意：这里只导入**不依赖 torch** 的符号。模型类与训练函数通过
 # ``meeting_butler.annotation`` 的惰性属性访问（见该子包 ``__getattr__``），
 # 以免在未安装 torch 的环境下 `import meeting_butler` 直接失败。
@@ -195,7 +195,7 @@ from .annotation import (
     split_corpus,
 )
 
-# 流式处理层 — 说话人分离（开题报告主线：研究内容 1）
+# 流式处理层 — 说话人分离（主线模块）
 # 这一层不依赖 torch / scipy / sklearn，只用 numpy，因此可以无条件导入。
 from .diarization import (
     EMBED_DIM,
@@ -228,7 +228,7 @@ from .diarization import (
 )
 
 # 混合架构：模型网关与数据合规
-# ⚠️ 可选增强层：开题报告将端云调度与敏感信息脱敏定位为
+# ⚠️ 可选增强层：端云调度与敏感信息脱敏定位为
 #    「高敏感场景下的可选增强，不作为核心功能目标」。
 #    这里仍然导出以保持既有调用方可用，但主链路不依赖此二者。
 from .gateway import (
@@ -351,7 +351,7 @@ __all__ = [
     "build_tag_sequence", "decode_bio", "build_seed_corpus", "corpus_statistics",
     "default_corpus_path", "load_corpus", "load_or_build_corpus", "save_corpus", "slot_pools",
     "split_corpus",
-    # 流式处理层 — 说话人分离（研究内容 1）
+    # 流式处理层 — 说话人分离（主线）
     "DIARIZATION_REGISTRY", "Assignment", "AudioTimeline", "ClusterConfig",
     "DiarizationConfig", "DiarizationFeatureConfig", "DiarizationScore", "EMBED_DIM",
     "EmbeddingConfig", "FeatureConfig", "FrameFeatures", "MergeEvent",

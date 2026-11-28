@@ -1,6 +1,6 @@
 """流式处理层 — 决策项结构化抽取的大模型服务（讯飞星火 4.0Ultra）。
 
-对应开题报告「决策项结构化抽取」：
+本模块负责决策项结构化抽取：
 
 * 以**结构化 Prompt** 约束模型按固定 JSON Schema 输出摘要 / 决策 / 待办；
 * 以 ``temperature=0.2`` + ``response_format=json_object`` 降低发散；
@@ -296,7 +296,7 @@ def _infer_owner(task: str, source_text: str, speaker: str) -> str:
 
     1. 先用规则抽取器从任务/原文中抽取明确负责人（「由X负责」）；
     2. 若为「我来负责」类自述，且已知发言人姓名，则归到发言人；
-    3. 都不满足则返回「未指定」（不猜测，符合开题报告要求）。
+    3. 都不满足则返回「未指定」（不猜测，符合设计要求）。
     """
     from ..config import DEFAULT_SPEAKER
     from .rule_extractor import extract_owner

@@ -2,7 +2,7 @@
 
 不依赖 ffmpeg：mp3 用 soundfile 解码，scipy 重采样到 16 kHz，wave 写 WAV。
 用途：为 BIO 三要素评测补一场**有具名负责人与明确截止时间**的会议数据。
-⚠️ 合成语音（无重叠、无背景噪声、吐字清晰）→ ASR/抽取指标偏乐观，论文须标注为
+⚠️ 合成语音（无重叠、无背景噪声、吐字清晰）→ ASR/抽取指标偏乐观，报告中须标注为
    "合成模拟会议"，不能替代真实会议结论。
 
 用法：python evaluation/generate_sim_meeting.py [--out data/uploads/sim_meeting.wav]
@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
 
     duration = len(pcm) / SAMPLE_RATE
     print(f"\n输出：{out}｜{duration / 60:.1f} 分钟｜{out.stat().st_size / 1024 / 1024:.1f} MB")
-    print("注意：合成语音（无重叠/无噪声），仅作补充覆盖度与管线验证，论文须标注为模拟数据。")
+    print("注意：合成语音（无重叠/无噪声），仅作补充覆盖度与管线验证，报告中须标注为模拟数据。")
     return 0
 
 
